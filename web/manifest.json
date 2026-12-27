@@ -1,0 +1,42 @@
+{
+    "name": "轻题 - 背题刷题与资料导入",
+    "short_name": "轻题",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#F9F8F3",
+    "theme_color": "#1D6B52",
+    "description": "面向 iPhone 与 iPad 的护眼背题刷题、多格式题库导入、PDF/讲义智能出题与联网检索应用",
+    "orientation": "any",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/apple-touch-icon.png",
+            "sizes": "180x180",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "any"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "any"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

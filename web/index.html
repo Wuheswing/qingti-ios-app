@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="description" content="轻题 (QingTi) — 面向 iPhone 与 iPad 的护眼背题刷题、多格式资料导入、PDF 讲义出题与联网检索应用">
+  <meta name="theme-color" content="#1D6B52">
+  <meta name="format-detection" content="telephone=no">
+
+  <!-- iOS & iPadOS Safari 主屏幕独立全屏 PWA 配置 -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="轻题">
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="152x152" href="icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="167x167" href="icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+
+  <!-- Favicon & PWA Manifest -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+  <link rel="manifest" href="manifest.json">
+
+  <title>轻题 - 背题刷题与资料导入</title>
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #F9F8F3;
+      color: #1F2E28;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    #qingti-splash {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background-color: #F9F8F3;
+      padding: env(safe-area-inset-top, 20px) 24px env(safe-area-inset-bottom, 24px);
+      transition: opacity 0.28s ease-out, visibility 0.28s ease-out;
+    }
+
+    #qingti-splash.qingti-splash-hide {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .qingti-logo-wrap {
+      width: 76px;
+      height: 76px;
+      border-radius: 20px;
+      overflow: hidden;
+      box-shadow: 0 10px 26px rgba(29, 107, 82, 0.18);
+      margin-bottom: 18px;
+      background: linear-gradient(135deg, #1F7459 0%, #15523E 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qingti-logo-wrap img {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .qingti-title {
+      font-size: 24px;
+      font-weight: 700;
+      color: #1D6B52;
+      letter-spacing: 1.5px;
+      margin: 0 0 8px 0;
+    }
+
+    .qingti-subtitle {
+      font-size: 13.5px;
+      color: #5C7269;
+      margin: 0 0 26px 0;
+      text-align: center;
+    }
+
+    .qingti-progress-track {
+      width: 168px;
+      height: 5px;
+      border-radius: 999px;
+      background-color: #E3EFEA;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .qingti-progress-bar {
+      position: absolute;
+      top: 0;
+      left: -45%;
+      width: 45%;
+      height: 100%;
+      border-radius: 999px;
+      background-color: #1D6B52;
+      animation: qingti-slide 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .qingti-status {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: #748A81;
+    }
+
+    @keyframes qingti-slide {
+      0% { left: -45%; width: 38%; }
+      50% { width: 55%; }
+      100% { left: 100%; width: 38%; }
+    }
+  </style>
+</head>
+<body>
+  <!-- 护眼暖米白首屏中文加载提示（Flutter 首帧渲染完成后自动平滑移除） -->
+  <div id="qingti-splash" role="status" aria-live="polite">
+    <div class="qingti-logo-wrap">
+      <img src="icons/apple-touch-icon.png" alt="轻题图标">
+    </div>
+    <h1 class="qingti-title">轻题</h1>
+    <p class="qingti-subtitle">护眼背题 · 答题训练 · 资料导入 · 联网检索</p>
+    <div class="qingti-progress-track">
+      <div class="qingti-progress-bar"></div>
+    </div>
+    <div class="qingti-status">正在准备本地题库与学习环境…</div>
+  </div>
+
+  <script>
+    (function () {
+      var removed = false;
+      function dismissSplash() {
+        if (removed) return;
+        var el = document.getElementById('qingti-splash');
+        if (!el) return;
+        removed = true;
+        el.classList.add('qingti-splash-hide');
+        setTimeout(function () {
+          if (el && el.parentNode) {
+            el.parentNode.removeChild(el);
+          }
+        }, 320);
+      }
+
+      window.addEventListener('flutter-first-frame', dismissSplash, { once: true });
+
+      if (window.MutationObserver) {
+        var observer = new MutationObserver(function () {
+          if (
+            document.querySelector('flutter-view') ||
+            document.querySelector('flt-glass-pane')
+          ) {
+            observer.disconnect();
+            setTimeout(dismissSplash, 120);
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+
+      // 兜底保护：即使特殊浏览器未派发首帧事件也不阻塞交互
+      setTimeout(dismissSplash, 12000);
+    })();
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

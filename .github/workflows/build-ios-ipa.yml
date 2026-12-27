@@ -1,0 +1,102 @@
+name: Build Universal iOS & iPadOS IPA (Unsigned) & Web PWA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-and-web:
+    name: 编译 iPhone & iPad 通用 IPA 与 Web PWA
+    runs-on: macos-latest
+
+    steps:
+      - name: 检出仓库源码 (Checkout)
+        uses: actions/checkout@v4
+
+      - name: 配置 Flutter 稳定版环境 (Setup Flutter)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 打印构建环境版本信息
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: 安装项目依赖 (flutter pub get)
+        run: |
+          if [ -f pubspec.lock ]; then
+            sed -i '' 's|https://pub.flutter-io.cn|https://pub.dev|g' pubspec.lock
+          fi
+          flutter pub get
+
+      - name: 运行自动化单元测试与 UI 测试 (flutter test)
+        run: flutter test
+
+      - name: 预生成并锁定 iOS 15.0 CocoaPods 配置
+        run: |
+          flutter build ios --config-only --no-codesign
+          if [ -f ios/Podfile ]; then
+            sed -i '' "s/^# *platform :ios.*/platform :ios, '15.0'/" ios/Podfile
+            sed -i '' "s/^platform :ios.*/platform :ios, '15.0'/" ios/Podfile
+          fi
+
+      - name: 编译 iOS / iPadOS 无签名 Release 应用包
+        run: flutter build ios --release --no-codesign
+
+      - name: 封装标准 Payload 结构并打包未签名 IPA
+        run: |
+          rm -rf build/ipa_staging QingTi-iOS-iPadOS-unsigned.ipa
+          mkdir -p build/ipa_staging/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ipa_staging/Payload/Runner.app
+          cd build/ipa_staging
+          zip -qry ../../QingTi-iOS-iPadOS-unsigned.ipa Payload
+          cd ../..
+          ls -lh QingTi-iOS-iPadOS-unsigned.ipa
+
+      - name: 上传 iPhone & iPad 通用未签名 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingTi-iOS-iPadOS-unsigned-ipa
+          path: QingTi-iOS-iPadOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 编译 Safari 主屏幕独立版 Web PWA 静态产物
+        run: |
+          flutter build web --release
+          rm -f QingTi-Web-PWA.zip
+          cd build/web
+          zip -qr ../../QingTi-Web-PWA.zip .
+          cd ../..
+          ls -lh QingTi-Web-PWA.zip
+
+      - name: 上传 Web PWA 静态网页部署包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingTi-Web-PWA-bundle
+          path: QingTi-Web-PWA.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 自动发布 GitHub Release 附件 (仅 v* 版本标签触发)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### 轻题 (QingTi) — iPhone & iPad 原生通用安装包与 Web PWA 部署包
+            - **`QingTi-iOS-iPadOS-unsigned.ipa`**：原生支持 iPhone 与 iPad（含 iPad 分屏多任务与妙控键盘快捷键）的通用未签名安装包，可使用 **Sideloadly / AltStore / SideStore / 爱思助手** 免费自签安装到真机。
+            - **`QingTi-Web-PWA.zip`**：免签名静态网页包，部署至任意静态托管服务后，用 iPhone/iPad Safari 打开并点击「分享 -> 添加到主屏幕」即可全屏独立运行。
+          files: |
+            QingTi-iOS-iPadOS-unsigned.ipa
+            QingTi-Web-PWA.zip

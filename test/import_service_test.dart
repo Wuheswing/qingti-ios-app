@@ -1,0 +1,441 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:qingti_app/data/sample_decks.dart';
+import 'package:qingti_app/models/app_settings.dart';
+import 'package:qingti_app/models/question.dart';
+import 'package:qingti_app/screens/import_screen.dart';
+import 'package:qingti_app/services/ai_generator_service.dart';
+import 'package:qingti_app/services/import_service.dart';
+import 'package:qingti_app/state/app_state.dart';
+import 'package:qingti_app/theme/app_theme.dart';
+import 'package:syncfusion_flutter_pdf/pdf.dart';
+
+void main() {
+  group('ImportService - TXT / Markdown 智能解析', () {
+    test('精准识别章节标题、多种题型标注、自动推断题型及分点参考答案 (AnswerPoint)', () {
+      const rawContent = '''
+# 制药安全复习总题库
+> 分类：专业课程
+
+第1章 绪论
+
+1. [思考题] 制药过程事故可体现出哪些特点？
+参考答案：
+1. 诱因多：多品种、间歇生产和频繁切换容易引起误投料、混料和交叉污染。
+2. 发展快：反应失控可导致温压骤升，继而引发泄漏、火灾或爆炸。
+3. 影响广：毒物和污染物可随空气、水体扩散，危及人员和周边环境。
+解析：记忆口诀「诱因多、发展快、影响广」。
+
+18、【单选题】制药工业中，间歇式反应最突出的安全风险是？
+A. 水电消耗恒定
+B、人工频繁投料与非稳态热积累
+(C) 连续稳态运行
+（D）常温水相稀释
+答案：B
+说明：间歇釜式操作人工介入频繁。
+
+## 第二章 反应热风险评估
+
+2. 制药过程本质安全设计包括哪些原则？（未标明题型，按多字母答案自动推断多选）
+A. 最小化
+B. 替代
+C. 缓和
+D. 简化
+答案：ABCD
+
+3. 只要配备了安全阀就无需评估最大绝热温升。
+答案：×
+解析：安全阀是被动减轻措施，产气过快时可能泄放不及。
+
+Q: 为什么小试安全的工艺放大后可能发生热失控？
+答：
+比表面积下降
+反应釜体积按立方增长而换热面积按平方增长。
+
+传质混合滞后
+放大后搅拌不均易导致局部过热与物料热累积。
+''';
+
+      final result = ImportService.parseQuestions(rawContent);
+      expect(result.detectedFormat, ImportFormat.txtOrMarkdown);
+      expect(result.suggestedTitle, '制药安全复习总题库');
+      expect(result.suggestedCategory, '专业课程');
+      expect(result.questions.length, 5);
+      expect(result.chapters, ['第1章 绪论', '第二章 反应热风险评估']);
+
+      // Question 1: 思考题 + 分点 AnswerPoint (确保答案内的 1./2./3. 不会被误拆成新题！)
+      final q1 = result.questions[0];
+      expect(q1.chapter, '第1章 绪论');
+      expect(q1.type, QuestionType.thinking);
+      expect(q1.stem, '制药过程事故可体现出哪些特点？');
+      expect(q1.effectiveAnswerPoints.length, 3);
+      expect(q1.effectiveAnswerPoints[0].title, '诱因多');
+      expect(q1.effectiveAnswerPoints[0].detail, contains('误投料'));
+      expect(q1.effectiveAnswerPoints[1].title, '发展快');
+      expect(q1.effectiveAnswerPoints[2].title, '影响广');
+      expect(q1.explanation, contains('诱因多、发展快、影响广'));
+
+      // Question 2: 单选题 + 多种选项前缀 A. / B、 / (C) / （D）
+      final q2 = result.questions[1];
+      expect(q2.type, QuestionType.singleChoice);
+      expect(q2.options.length, 4);
+      expect(q2.options.map((o) => o.label).toList(), ['A', 'B', 'C', 'D']);
+      expect(q2.correctOptionLabels, ['B']);
+      expect(q2.checkObjectiveAnswer(['b']), isTrue);
+
+      // Question 3: 未标注题型 + 多字母答案 -> 自动判为多选题
+      final q3 = result.questions[2];
+      expect(q3.chapter, '第二章 反应热风险评估');
+      expect(q3.type, QuestionType.multipleChoice);
+      expect(q3.correctOptionLabels, ['A', 'B', 'C', 'D']);
+
+      // Question 4: 未标注题型 + 答案 "×" -> 自动判为判断题并补全 A=正确/B=错误
+      final q4 = result.questions[3];
+      expect(q4.type, QuestionType.trueFalse);
+      expect(q4.options.length, 2);
+      expect(q4.correctOptionLabels, ['B']);
+
+      // Question 5: Q:/答：多段标题块解析为 AnswerPoint
+      final q5 = result.questions[4];
+      expect(q5.type, QuestionType.thinking);
+      expect(q5.effectiveAnswerPoints.length, 2);
+      expect(q5.effectiveAnswerPoints[0].title, '比表面积下降');
+      expect(q5.effectiveAnswerPoints[1].title, '传质混合滞后');
+    });
+  });
+
+  group('ImportService - CSV & JSON 解析', () {
+    test('CSV 解析兼容 UTF-8 BOM、多列中文表头及双列简表', () {
+      const csvWithBom =
+          '\uFEFF章节,题型,题干,选项A,选项B,选项C,选项D,答案,解析\n'
+          '第一章,单选题,DSC 主要用于测定什么？,分解放热起始温度与分解焓,旋光度,折光率,溶解度,A,微量热筛查核心仪器\n'
+          '第一章,多选题,防静电核心措施有哪些？,限制管道流速,液下管浸没进料,法兰跨接接地与氮封,绝缘塑料桶敞口接料,"A,B,C",严禁高位喷溅\n'
+          '第二章,思考题,简述 LOPA 的核心作用。,,,,,"1. 半定量风险评估：连接定性 HAZOP 与定量 QRA；2. 确定 SIL 等级：科学计算安全仪表等级。",保护层分析\n';
+
+      final parsed = ImportService.parseQuestions(
+        csvWithBom,
+        fileName: 'safety_questions.csv',
+      );
+      expect(parsed.detectedFormat, ImportFormat.csv);
+      expect(parsed.suggestedTitle, 'safety_questions');
+      expect(parsed.questions.length, 3);
+
+      expect(parsed.questions[0].type, QuestionType.singleChoice);
+      expect(parsed.questions[0].correctOptionLabels, ['A']);
+
+      expect(parsed.questions[1].type, QuestionType.multipleChoice);
+      expect(parsed.questions[1].correctOptionLabels, ['A', 'B', 'C']);
+
+      final q3 = parsed.questions[2];
+      expect(q3.type, QuestionType.thinking);
+      expect(q3.effectiveAnswerPoints.length, 2);
+      expect(q3.effectiveAnswerPoints[0].title, '半定量风险评估');
+      expect(q3.effectiveAnswerPoints[1].title, '确定 SIL 等级');
+
+      // 双列 CSV：`题目,答案`
+      const twoColCsv =
+          '题目,答案\n'
+          '氮气吹扫后的反应釜进入前无需测氧。,错\n'
+          '什么是 MTSR？,"核心定义：冷却失效时体系能达到的最高合成温度；工程意义：判断是否触发二次分解的关键阈值"\n';
+      final twoColParsed = ImportService.parseQuestions(twoColCsv);
+      expect(twoColParsed.detectedFormat, ImportFormat.csv);
+      expect(twoColParsed.questions.length, 2);
+      expect(twoColParsed.questions[0].type, QuestionType.trueFalse);
+      expect(twoColParsed.questions[0].correctOptionLabels, ['B']);
+      expect(twoColParsed.questions[1].effectiveAnswerPoints.length, 2);
+    });
+
+    test('JSON 解析兼容灵活字段别名题目数组与完整 StudyDeck 对象', () {
+      const flexibleArrayJson = '''
+[
+  {
+    "question": "制药过程事故有哪些特点？",
+    "chapter": "第 1 章",
+    "type": "思考题",
+    "points": [
+      {"title": "诱因多", "detail": "多品种间歇生产易误投料"},
+      {"title": "发展快", "detail": "失控温压骤升"},
+      {"title": "影响广", "detail": "毒物扩散污染环境"}
+    ]
+  },
+  {
+    "title": "下列哪些属于粉尘爆炸要素？",
+    "options": ["A. 可燃粉尘与氧气", "B. 点火源", "C. 悬浮粉尘云", "D. 受限空间"],
+    "correct": "ABCD",
+    "explanation": "粉尘爆炸五边形"
+  }
+]
+''';
+
+      final res = ImportService.parseQuestions(flexibleArrayJson);
+      expect(res.detectedFormat, ImportFormat.json);
+      expect(res.questions.length, 2);
+      expect(res.questions[0].type, QuestionType.thinking);
+      expect(res.questions[0].effectiveAnswerPoints.length, 3);
+      expect(res.questions[1].type, QuestionType.multipleChoice);
+      expect(res.questions[1].options.length, 4);
+      expect(res.questions[1].correctOptionLabels, ['A', 'B', 'C', 'D']);
+    });
+  });
+
+  group('ImportService - PDF 字节流提取与导出无损往返', () {
+    test('extractDocumentFromBytes 支持真实 PDF 字节提取与 UTF-8/BOM 文本解码', () {
+      // Create an in-memory PDF via Syncfusion PdfDocument
+      final pdf = PdfDocument();
+      pdf.pages.add().graphics.drawString(
+        'Chapter 1 Pharma Process Safety MTSR & TMRad',
+        PdfStandardFont(PdfFontFamily.helvetica, 14),
+        bounds: const Rect.fromLTWH(20, 20, 450, 40),
+      );
+      pdf.pages.add().graphics.drawString(
+        'Chapter 2 Inherently Safer Design Principles',
+        PdfStandardFont(PdfFontFamily.helvetica, 14),
+        bounds: const Rect.fromLTWH(20, 20, 450, 40),
+      );
+      final pdfBytes = Uint8List.fromList(pdf.saveSync());
+      pdf.dispose();
+
+      final extractedPdf = ImportService.extractDocumentFromBytes(
+        pdfBytes,
+        fileName: 'lecture_notes.pdf',
+      );
+      expect(extractedPdf.extension, 'pdf');
+      expect(extractedPdf.pageCount, 2);
+      expect(extractedPdf.text, contains('Pharma Process Safety'));
+      expect(extractedPdf.text, contains('Inherently Safer Design'));
+
+      // UTF-8 with BOM bytes decoding
+      final textBytes = Uint8List.fromList([
+        0xEF,
+        0xBB,
+        0xBF,
+        ...utf8.encode('第 1 章 绪论\n1. 测试题目'),
+      ]);
+      final decodedText = ImportService.extractTextFromBytes(
+        textBytes,
+        fileName: 'notes.md',
+      );
+      expect(decodedText, '第 1 章 绪论\n1. 测试题目');
+    });
+
+    test('JSON 与 Markdown 导出再导入实现 100% 无损往返 (Round-Trip)', () {
+      final originalDeck = SampleDecks.buildPharmaSafetyDeck();
+
+      // 1. JSON lossless round-trip
+      final exportedJson = ImportService.exportDeckToJson(originalDeck);
+      final reimportedFromJson = ImportService.parseQuestions(exportedJson);
+      expect(reimportedFromJson.detectedFormat, ImportFormat.json);
+      expect(reimportedFromJson.suggestedTitle, originalDeck.title);
+      expect(reimportedFromJson.suggestedCategory, originalDeck.category);
+      expect(
+        reimportedFromJson.questions.length,
+        originalDeck.questions.length,
+      );
+      for (var i = 0; i < originalDeck.questions.length; i++) {
+        final orig = originalDeck.questions[i];
+        final copy = reimportedFromJson.questions[i];
+        expect(copy.type, orig.type);
+        expect(copy.chapter, orig.chapter);
+        expect(copy.stem, orig.stem);
+        expect(copy.correctOptionLabels, orig.correctOptionLabels);
+        expect(
+          copy.effectiveAnswerPoints.length,
+          orig.effectiveAnswerPoints.length,
+        );
+      }
+
+      // 2. Markdown lossless round-trip
+      final exportedMd = ImportService.exportDeckToMarkdown(originalDeck);
+      final reimportedFromMd = ImportService.parseQuestions(exportedMd);
+      expect(reimportedFromMd.detectedFormat, ImportFormat.txtOrMarkdown);
+      expect(reimportedFromMd.suggestedTitle, originalDeck.title);
+      expect(reimportedFromMd.suggestedCategory, originalDeck.category);
+      expect(reimportedFromMd.questions.length, originalDeck.questions.length);
+
+      // Check Question 18 (index 17) specifically matches the reference card!
+      final q18Orig = originalDeck.questions[17];
+      final q18Md = reimportedFromMd.questions[17];
+      expect(q18Md.type, QuestionType.thinking);
+      expect(q18Md.stem, q18Orig.stem);
+      expect(q18Md.effectiveAnswerPoints.length, 3);
+      expect(
+        q18Md.effectiveAnswerPoints.map((p) => p.title).toList(),
+        ['诱因多', '发展快', '影响广'],
+      );
+      expect(q18Md.explanation, q18Orig.explanation);
+    });
+  });
+
+  group('AiGeneratorService - 免 Key 本地规则提炼与 AI 接口解析', () {
+    test('generateQuestionsOffline 免 Key 从讲义智能生成背诵题卡与客观刷题卡', () {
+      final subjectiveCards = AiGeneratorService.generateQuestionsOffline(
+        sourceText: AiGeneratorService.sampleLectureMaterial,
+        count: 10,
+        preference: QuestionPreference.subjectiveFocus,
+      );
+      expect(subjectiveCards, isNotEmpty);
+      expect(
+        subjectiveCards.any((q) => q.type == QuestionType.termDefinition),
+        isTrue,
+      );
+      expect(
+        subjectiveCards.any(
+          (q) =>
+              q.type == QuestionType.thinking ||
+              q.type == QuestionType.shortAnswer,
+        ),
+        isTrue,
+      );
+      expect(
+        subjectiveCards.every((q) => q.effectiveAnswerPoints.isNotEmpty),
+        isTrue,
+      );
+
+      final mixedCards = AiGeneratorService.generateQuestionsOffline(
+        sourceText: AiGeneratorService.sampleLectureMaterial,
+        count: 10,
+        preference: QuestionPreference.mixed,
+      );
+      expect(mixedCards, isNotEmpty);
+      expect(mixedCards.any((q) => q.type.isObjective), isTrue);
+      expect(mixedCards.any((q) => !q.type.isObjective), isTrue);
+    });
+
+    test('generateQuestionsWithAi 规范化 URL、剥离 Markdown 代码围栏与超长文本抽样', () async {
+      expect(
+        AiGeneratorService.normalizeChatCompletionsUrl(
+          'https://api.deepseek.com/v1/',
+        ),
+        'https://api.deepseek.com/v1/chat/completions',
+      );
+
+      final longLecture = List.generate(
+        600,
+        (i) => '## 第 ${i + 1} 节 考点\n微通道反应器具有极高比表面积与传热速率，能显著降低热失控风险。',
+      ).join('\n\n');
+      final sampled = AiGeneratorService.sampleLongLectureText(
+        longLecture,
+        maxChars: 5000,
+      );
+      expect(sampled.length, lessThanOrEqualTo(5000));
+      expect(sampled, contains('第 1 节'));
+
+      final mockClient = MockClient((request) async {
+        expect(
+          request.url.toString(),
+          'https://api.deepseek.com/v1/chat/completions',
+        );
+        expect(request.headers['Authorization'], 'Bearer sk-test-key');
+
+        const aiPayload = {
+          'choices': [
+            {
+              'message': {
+                'content': '''<think>先梳理讲义核心知识点</think>
+```json
+[
+  {
+    "chapter": "第 1 章 绪论",
+    "type": "thinking",
+    "stem": "为什么微通道反应器能提升强放热反应本质安全性？",
+    "options": [],
+    "correctOptionLabels": [],
+    "answerPoints": [
+      {"title": "持液量极小", "detail": "在线危险物料存量仅为传统釜的千分之一"},
+      {"title": "传热效率极高", "detail": "比表面积大，反应放热可瞬时移走"}
+    ],
+    "explanation": "本质安全最小化原则典型应用"
+  }
+]
+```''',
+              },
+            },
+          ],
+        };
+
+        return http.Response.bytes(
+          utf8.encode(jsonEncode(aiPayload)),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final generated = await AiGeneratorService.generateQuestionsWithAi(
+        sourceText: AiGeneratorService.sampleLectureMaterial,
+        settings: const AppSettings(
+          aiBaseUrl: 'https://api.deepseek.com/v1/',
+          aiApiKey: 'sk-test-key',
+          aiModel: 'deepseek-chat',
+        ),
+        count: 5,
+        httpClient: mockClient,
+      );
+
+      expect(generated.length, 1);
+      expect(generated.first.type, QuestionType.thinking);
+      expect(generated.first.effectiveAnswerPoints.length, 2);
+      expect(generated.first.effectiveAnswerPoints.first.title, '持液量极小');
+    });
+  });
+
+  group('ImportScreen - iPhone & iPad 自适应 UI 渲染与交互冒烟测试', () {
+    testWidgets('支持填入示例模板解析入库、讲义免 Key 制卡及 iPad 宽屏双栏无溢出', (tester) async {
+      final appState = AppStateController()..initializeInMemory();
+
+      // Test on iPad landscape size (1180 x 820)
+      tester.view.physicalSize = const Size(1180, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: ImportScreen(appState: appState),
+        ),
+      );
+
+      expect(find.text('导入资料与智能出题'), findsOneWidget);
+
+      // Mode 1: Tap "填入示例格式模板" -> automatically parses 5 sample questions
+      await tester.tap(find.text('填入示例格式模板'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('共 5 题'), findsWidgets);
+      expect(find.text('诱因多'), findsOneWidget);
+
+      // Switch to Mode 2: 讲义出题
+      await tester.tap(find.text('讲义出题'));
+      await tester.pumpAndSettle();
+
+      final sampleLectureBtn = find.text('填入示例复习讲义');
+      await tester.ensureVisible(sampleLectureBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(sampleLectureBtn);
+      await tester.pumpAndSettle();
+
+      final offlineGenBtn = find.text('本地规则免 Key 快速制卡');
+      await tester.ensureVisible(offlineGenBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(offlineGenBtn);
+      await tester.pumpAndSettle();
+
+      expect(find.text('智能提炼预览'), findsOneWidget);
+
+      // Switch to Mode 3: 导出备份
+      await tester.tap(find.text('导出备份'));
+      await tester.pumpAndSettle();
+      expect(find.text('一键复制到剪贴板'), findsOneWidget);
+
+      // Resize to iPhone portrait (390 x 844) and verify zero layout overflow
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
