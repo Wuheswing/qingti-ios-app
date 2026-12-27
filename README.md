@@ -17,10 +17,10 @@
 - **iPad 横竖屏与多任务分屏**：完整支持 **iPadOS Split View（分屏浏览）与 Slide Over（侧拉悬浮）**，一边看教材/网课 PDF 一边用「轻题」背诵刷题。
 - **iPad 宽屏分栏与外接键盘快捷键**：iPad 端自动切换为左侧 `NavigationRail` 侧边栏 + 多列题库网格，做题页可一键展开**右侧常驻联网解析分栏**；连接妙控键盘或蓝牙键盘时，支持 **`←` / `→` 左右方向键切题**、**`Space` 空格键揭晓答案**。
 
-### 3. 多格式题库导入与 PDF / 讲义智能出题
-- **iPhone / iPad「文件 (Files) / iCloud Drive」直读导入**：支持一键选择或直接粘贴 **TXT、Markdown (`.md`)、CSV (`.csv`)、JSON (`.json`)** 题库文件，智能识别章节、7 大题型与分点参考答案，导入前可逐题预览编辑。
-- **PDF / 复习讲义自动出题（AI + 免 Key 双引擎）**：
-  - 纯本地离线提取 `.pdf` / `.md` / `.txt` 讲义全文；
+### 3. 多格式题库导入（含 Word / JSON 全兼容）与 PDF / 讲义智能出题
+- **iPhone / iPad「文件 (Files) / iCloud Drive / 微信另存文件」直读导入**：支持一键选择或直接粘贴 **Word (`.docx` / `.doc`)、JSON (`.json` / `.jsonl`，兼容任意中英文键名、嵌套章节、题型字典、Pandas 列式及 GBK 编码)、TXT、Markdown (`.md`)、CSV (`.csv`)、PDF** 题库文件，智能识别章节、Word 自动编号、Word 表格题库、7 大题型与分点参考答案，粘贴或选文件后即时预览识别结果。
+- **Word / PDF / 复习讲义自动出题（AI + 免 Key 双引擎）**：
+  - 纯本地离线提取 `.docx` / `.doc` / `.pdf` / `.md` / `.txt` 讲义全文；
   - **✨ AI 智能提炼出题**：兼容 DeepSeek、Google Gemini、硅基流动、OpenAI 等接口，按指定题量与题型偏好自动生成带分点答案的高质量题卡；
   - **⚡ 本地规则免 Key 快速制卡**：无需填写任何 API Key、无需联网，自动扫描讲义标题层级、编号要点与定义句式生成背诵题卡。
 - **跨设备无损备份**：支持将任意题库一键导出为 JSON 或 Markdown，轻松在 iPhone 与 iPad 之间同步迁移。

@@ -1,15 +1,20 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:csv/csv.dart';
+import 'package:fast_gbk/fast_gbk.dart';
+import 'package:html/dom.dart' as html_dom;
+import 'package:html/parser.dart' as html_parser;
 import 'package:syncfusion_flutter_pdf/pdf.dart';
+import 'package:xml/xml.dart';
 
 import '../models/deck.dart';
 import '../models/question.dart';
 
 enum ImportFormat {
   auto('自动识别'),
-  txtOrMarkdown('TXT / Markdown'),
+  txtOrMarkdown('TXT / Word / MD'),
   csv('CSV 表格'),
   json('JSON 数据');
 
@@ -22,12 +27,14 @@ class ExtractedDocumentResult {
   final int? pageCount;
   final String fileName;
   final String extension;
+  final List<String> warnings;
 
   const ExtractedDocumentResult({
     required this.text,
     required this.fileName,
     required this.extension,
     this.pageCount,
+    this.warnings = const [],
   });
 
   int get charCount => text.trim().runes.length;
@@ -85,6 +92,18 @@ class _DraftQuestion {
   _DraftQuestion({required this.chapter, this.explicitType});
 
   bool get hasContent => stemLines.any((l) => l.trim().isNotEmpty);
+}
+
+class _DocxNumberingLevel {
+  final String numFmt;
+  final String lvlText;
+  final int start;
+
+  const _DocxNumberingLevel({
+    required this.numFmt,
+    required this.lvlText,
+    this.start = 1,
+  });
 }
 
 class ImportService {
@@ -172,7 +191,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 }''';
 
   // ---------------------------------------------------------------------------
-  // Document & PDF Byte Stream Extraction (Web / iOS / iPadOS safe)
+  // Document, Word (.docx / .doc) & PDF Byte Stream Extraction
   // ---------------------------------------------------------------------------
 
   static String extractTextFromBytes(
@@ -190,6 +209,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     final dotIndex = lowerName.lastIndexOf('.');
     final ext = dotIndex >= 0 ? lowerName.substring(dotIndex + 1) : '';
 
+    // 1. PDF (%PDF-)
     final isPdfMagic = bytes.length >= 5 &&
         bytes[0] == 0x25 && // %
         bytes[1] == 0x50 && // P
@@ -201,12 +221,720 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return _extractPdfBytes(bytes, fileName: fileName);
     }
 
+    // 2. Word .docx / OOXML ZIP (PK\x03\x04)
+    final isZipMagic = bytes.length >= 4 &&
+        bytes[0] == 0x50 && // P
+        bytes[1] == 0x4B && // K
+        bytes[2] == 0x03 &&
+        bytes[3] == 0x04;
+
+    if (ext == 'docx' || isZipMagic) {
+      final docxResult = _tryExtractDocxBytes(bytes, fileName: fileName);
+      if (docxResult != null) return docxResult;
+      if (ext == 'docx') {
+        throw const FormatException('无法解析该 .docx Word 文档，请确认文件未损坏或未加密');
+      }
+    }
+
+    // 3. Legacy .doc (OLE2 binary, Word 2003 XML, HTML-disguised .doc, or RTF)
+    final isOle2Magic = bytes.length >= 8 &&
+        bytes[0] == 0xD0 &&
+        bytes[1] == 0xCF &&
+        bytes[2] == 0x11 &&
+        bytes[3] == 0xE0 &&
+        bytes[4] == 0xA1 &&
+        bytes[5] == 0xB1 &&
+        bytes[6] == 0x1A &&
+        bytes[7] == 0xE1;
+
+    if (ext == 'doc' || ext == 'rtf' || isOle2Magic) {
+      return _extractLegacyDocOrRtfBytes(
+        bytes,
+        fileName: fileName,
+        ext: ext.isEmpty ? 'doc' : ext,
+        isOle2Magic: isOle2Magic,
+      );
+    }
+
+    // 4. Plain text / JSON / CSV / Markdown (UTF-8, UTF-16, or GBK)
     final decoded = decodeTextBytes(bytes);
     return ExtractedDocumentResult(
       text: _normalizeNewlines(decoded),
       fileName: fileName,
       extension: ext.isEmpty ? 'txt' : ext,
     );
+  }
+
+  /// Pure-Dart OOXML `.docx` reader supporting paragraphs, Heading styles,
+  /// Word automatic numbering (`1.`, `A.`), line breaks, and Word `<w:tbl>` tables.
+  static ExtractedDocumentResult? _tryExtractDocxBytes(
+    Uint8List bytes, {
+    required String fileName,
+  }) {
+    if (bytes.isEmpty) return null;
+    Archive archive;
+    try {
+      archive = ZipDecoder().decodeBytes(bytes);
+    } catch (_) {
+      return null;
+    }
+
+    ArchiveFile? docEntry;
+    ArchiveFile? stylesEntry;
+    ArchiveFile? numberingEntry;
+
+    for (final file in archive.files) {
+      if (!file.isFile) continue;
+      final normalizedName = file.name.replaceAll('\\', '/').toLowerCase();
+      if (normalizedName == 'word/document.xml') {
+        docEntry = file;
+      } else if (normalizedName == 'word/styles.xml') {
+        stylesEntry = file;
+      } else if (normalizedName == 'word/numbering.xml') {
+        numberingEntry = file;
+      }
+    }
+
+    if (docEntry == null) return null;
+
+    final docXmlStr = utf8.decode(docEntry.content, allowMalformed: true);
+    final XmlDocument docXml;
+    try {
+      docXml = XmlDocument.parse(docXmlStr);
+    } catch (_) {
+      return null;
+    }
+
+    // 1. Parse Heading style mappings from word/styles.xml (if present)
+    final headingLevelsByStyleId = <String, int>{
+      'heading1': 1,
+      'heading 1': 1,
+      '1': 1,
+      '标题1': 1,
+      '标题 1': 1,
+      'heading2': 2,
+      'heading 2': 2,
+      '2': 2,
+      '标题2': 2,
+      '标题 2': 2,
+      'heading3': 3,
+      'heading 3': 3,
+      '3': 3,
+      '标题3': 3,
+      '标题 3': 3,
+    };
+    if (stylesEntry != null) {
+      try {
+        final stylesXml = XmlDocument.parse(
+          utf8.decode(stylesEntry.content, allowMalformed: true),
+        );
+        for (final styleEl in stylesXml.findAllElements(
+          'style',
+          namespace: '*',
+        )) {
+          final styleId = _xmlAttr(styleEl, 'styleId')?.trim();
+          if (styleId == null || styleId.isEmpty) continue;
+          String? nameVal;
+          int? outlineVal;
+          for (final child in styleEl.childElements) {
+            if (child.localName == 'name') {
+              nameVal = _xmlAttr(child, 'val');
+            } else if (child.localName == 'pPr') {
+              for (final pChild in child.childElements) {
+                if (pChild.localName == 'outlineLvl') {
+                  outlineVal = int.tryParse(_xmlAttr(pChild, 'val') ?? '');
+                }
+              }
+            }
+          }
+          final lowerName = (nameVal ?? '').trim().toLowerCase();
+          final headingMatch = RegExp(
+            r'^(?:heading|标题|title)\s*([1-6])$',
+          ).firstMatch(lowerName);
+          if (headingMatch != null) {
+            headingLevelsByStyleId[styleId.toLowerCase()] = int.parse(
+              headingMatch.group(1)!,
+            );
+          } else if (outlineVal != null && outlineVal >= 0 && outlineVal <= 2) {
+            headingLevelsByStyleId[styleId.toLowerCase()] = outlineVal + 1;
+          }
+        }
+      } catch (_) {
+        // Ignore optional styles.xml errors
+      }
+    }
+
+    // 2. Parse automatic numbering definitions from word/numbering.xml (if present)
+    final numIdToAbstractId = <String, String>{};
+    final abstractLevels = <String, Map<int, _DocxNumberingLevel>>{};
+    if (numberingEntry != null) {
+      try {
+        final numXml = XmlDocument.parse(
+          utf8.decode(numberingEntry.content, allowMalformed: true),
+        );
+        for (final absEl in numXml.findAllElements(
+          'abstractNum',
+          namespace: '*',
+        )) {
+          final absId = _xmlAttr(absEl, 'abstractNumId');
+          if (absId == null) continue;
+          final levelMap = <int, _DocxNumberingLevel>{};
+          for (final lvlEl in absEl.childElements) {
+            if (lvlEl.localName != 'lvl') continue;
+            final ilvl = int.tryParse(_xmlAttr(lvlEl, 'ilvl') ?? '0') ?? 0;
+            var fmt = 'decimal';
+            var txt = '%1.';
+            var start = 1;
+            for (final c in lvlEl.childElements) {
+              if (c.localName == 'numFmt') {
+                fmt = _xmlAttr(c, 'val') ?? fmt;
+              } else if (c.localName == 'lvlText') {
+                txt = _xmlAttr(c, 'val') ?? txt;
+              } else if (c.localName == 'start') {
+                start = int.tryParse(_xmlAttr(c, 'val') ?? '1') ?? 1;
+              }
+            }
+            levelMap[ilvl] = _DocxNumberingLevel(
+              numFmt: fmt,
+              lvlText: txt,
+              start: start,
+            );
+          }
+          abstractLevels[absId] = levelMap;
+        }
+        for (final numEl in numXml.findAllElements('num', namespace: '*')) {
+          final numId = _xmlAttr(numEl, 'numId');
+          if (numId == null) continue;
+          for (final c in numEl.childElements) {
+            if (c.localName == 'abstractNumId') {
+              final absId = _xmlAttr(c, 'val');
+              if (absId != null) {
+                numIdToAbstractId[numId] = absId;
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // Ignore optional numbering.xml errors
+      }
+    }
+
+    final counters = <String, int>{};
+
+    String nextAutoListPrefix(String numId, int ilvl) {
+      final counterKey = '$numId:$ilvl';
+      // Reset deeper sub-levels whenever parent level increments
+      counters.removeWhere((k, _) {
+        if (!k.startsWith('$numId:')) return false;
+        final lvl = int.tryParse(k.split(':').last) ?? 0;
+        return lvl > ilvl;
+      });
+
+      final absId = numIdToAbstractId[numId];
+      final levelMap = absId != null ? abstractLevels[absId] : null;
+      final levelDef = levelMap != null ? levelMap[ilvl] : null;
+      final start = levelDef?.start ?? 1;
+      final current = (counters[counterKey] ?? (start - 1)) + 1;
+      counters[counterKey] = current;
+
+      final fmt = levelDef?.numFmt ?? 'decimal';
+      if (fmt == 'bullet') {
+        return '- ';
+      }
+
+      String formattedToken;
+      if (fmt == 'upperLetter') {
+        final idx = (current - 1).clamp(0, 25).toInt();
+        formattedToken = String.fromCharCode(65 + idx);
+      } else if (fmt == 'lowerLetter') {
+        final idx = (current - 1).clamp(0, 25).toInt();
+        formattedToken = String.fromCharCode(97 + idx);
+      } else {
+        formattedToken = '$current';
+      }
+
+      final pattern = levelDef?.lvlText ?? '%${ilvl + 1}.';
+      var rendered = pattern.replaceAll('%${ilvl + 1}', formattedToken);
+      if (!rendered.contains(formattedToken)) {
+        rendered = '$formattedToken.';
+      }
+      // Ensure trailing punctuation/space so question & option parsers recognize `1. ` / `A. `
+      if (!RegExp(r'[\.\、\)\）:：\s]$').hasMatch(rendered)) {
+        rendered = '$rendered. ';
+      } else if (!rendered.endsWith(' ')) {
+        rendered = '$rendered ';
+      }
+      return rendered;
+    }
+
+    final outputBlocks = <String>[];
+    var estimatedPageBreaks = 1;
+
+    final body = docXml
+        .findAllElements('body', namespace: '*')
+        .cast<XmlElement?>()
+        .firstWhere((_) => true, orElse: () => null);
+    final rootNodes = body?.childElements ?? docXml.rootElement.childElements;
+
+    for (final node in rootNodes) {
+      if (node.localName == 'p') {
+        estimatedPageBreaks += _countDocxPageBreaks(node);
+        final line = _extractDocxParagraph(
+          node,
+          headingLevelsByStyleId: headingLevelsByStyleId,
+          nextAutoListPrefix: nextAutoListPrefix,
+        );
+        if (line.isNotEmpty) {
+          outputBlocks.add(line);
+        }
+      } else if (node.localName == 'tbl') {
+        final tableText = _extractDocxTable(node);
+        if (tableText.isNotEmpty) {
+          outputBlocks.add(tableText);
+        }
+      } else if (node.localName == 'sdt') {
+        // Structured document tags (content controls)
+        for (final p in node.findAllElements('p', namespace: '*')) {
+          final line = _extractDocxParagraph(
+            p,
+            headingLevelsByStyleId: headingLevelsByStyleId,
+            nextAutoListPrefix: nextAutoListPrefix,
+          );
+          if (line.isNotEmpty) {
+            outputBlocks.add(line);
+          }
+        }
+      }
+    }
+
+    final combined = outputBlocks
+        .join('\n')
+        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .trim();
+
+    return ExtractedDocumentResult(
+      text: combined,
+      pageCount: estimatedPageBreaks > 1 ? estimatedPageBreaks : null,
+      fileName: fileName,
+      extension: 'docx',
+    );
+  }
+
+  static int _countDocxPageBreaks(XmlElement p) {
+    var breaks = 0;
+    for (final el in p.descendants.whereType<XmlElement>()) {
+      if (el.localName == 'lastRenderedPageBreak') {
+        breaks++;
+      } else if (el.localName == 'br' && _xmlAttr(el, 'type') == 'page') {
+        breaks++;
+      }
+    }
+    return breaks;
+  }
+
+  static String _extractDocxParagraph(
+    XmlElement p, {
+    required Map<String, int> headingLevelsByStyleId,
+    required String Function(String numId, int ilvl) nextAutoListPrefix,
+  }) {
+    int? headingLevel;
+    String? numId;
+    var ilvl = 0;
+
+    for (final child in p.childElements) {
+      if (child.localName == 'pPr') {
+        for (final pr in child.childElements) {
+          if (pr.localName == 'pStyle') {
+            final styleVal = (_xmlAttr(pr, 'val') ?? '').trim().toLowerCase();
+            headingLevel ??= headingLevelsByStyleId[styleVal];
+          } else if (pr.localName == 'outlineLvl') {
+            final lvl = int.tryParse(_xmlAttr(pr, 'val') ?? '');
+            if (lvl != null && lvl >= 0 && lvl <= 2) {
+              headingLevel ??= lvl + 1;
+            }
+          } else if (pr.localName == 'numPr') {
+            for (final n in pr.childElements) {
+              if (n.localName == 'numId') {
+                final v = _xmlAttr(n, 'val');
+                if (v != null && v != '0') numId = v;
+              } else if (n.localName == 'ilvl') {
+                ilvl = int.tryParse(_xmlAttr(n, 'val') ?? '0') ?? 0;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final text = _extractDocxInlineText(p).trim();
+    if (text.isEmpty) return '';
+
+    if (headingLevel != null && headingLevel >= 1 && headingLevel <= 3) {
+      if (!text.startsWith('#')) {
+        return '${'#' * headingLevel} $text';
+      }
+      return text;
+    }
+
+    if (numId != null) {
+      final alreadyNumbered = RegExp(
+        r'^(?:\d+[\.\、\)]|[\(\（]?\d+[\)\）]|[A-Fa-f][\.\、\)\）]|\([A-Fa-f]\))',
+      ).hasMatch(text);
+      final prefix = nextAutoListPrefix(numId, ilvl);
+      if (!alreadyNumbered) {
+        return '$prefix$text';
+      }
+    }
+
+    return text;
+  }
+
+  static String _extractDocxInlineText(XmlNode root) {
+    final buf = StringBuffer();
+    void walk(XmlNode node) {
+      if (node is XmlElement) {
+        final name = node.localName;
+        if (name == 't' || name == 'delText') {
+          if (name == 't') {
+            buf.write(node.innerText);
+          }
+          return;
+        }
+        if (name == 'tab') {
+          buf.write('  ');
+          return;
+        }
+        if (name == 'br' || name == 'cr') {
+          buf.write('\n');
+          return;
+        }
+      }
+      for (final child in node.children) {
+        walk(child);
+      }
+    }
+
+    walk(root);
+    return buf.toString();
+  }
+
+  /// Extracts Word `<w:tbl>` tables. If the table has recognizable question-bank
+  /// headers (`题目/题干`, `答案`, `选项A`...), converts each row into clean structured
+  /// question blocks; otherwise converts rows into readable lines.
+  static String _extractDocxTable(XmlElement tbl) {
+    final rows = <List<String>>[];
+    for (final tr in tbl.childElements) {
+      if (tr.localName != 'tr') continue;
+      final rowCells = <String>[];
+      for (final tc in tr.childElements) {
+        if (tc.localName != 'tc') continue;
+        final cellParagraphs = <String>[];
+        for (final p in tc.childElements) {
+          if (p.localName == 'p') {
+            final t = _extractDocxInlineText(p).trim();
+            if (t.isNotEmpty) cellParagraphs.add(t);
+          }
+        }
+        rowCells.add(cellParagraphs.join('\n').trim());
+      }
+      if (rowCells.any((c) => c.isNotEmpty)) {
+        rows.add(rowCells);
+      }
+    }
+
+    if (rows.isEmpty) return '';
+
+    final colMap = _detectCsvHeaderMapping(rows.first);
+    if (colMap != null && rows.length >= 2) {
+      final blocks = <String>[];
+      for (var r = 1; r < rows.length; r++) {
+        final cells = rows[r];
+        String cell(String key) {
+          final idx = colMap[key];
+          if (idx == null || idx < 0 || idx >= cells.length) return '';
+          return cells[idx].trim();
+        }
+
+        final stem = cell('stem');
+        if (stem.isEmpty) continue;
+        final buf = StringBuffer();
+        final chap = cell('chapter');
+        if (chap.isNotEmpty) {
+          buf.writeln('## $chap');
+        }
+        final qType = cell('type');
+        if (qType.isNotEmpty) {
+          buf.writeln('$r. [$qType] $stem');
+        } else {
+          buf.writeln('$r. $stem');
+        }
+        for (final label in ['A', 'B', 'C', 'D', 'E', 'F']) {
+          final opt = cell('opt$label');
+          if (opt.isNotEmpty) {
+            buf.writeln('$label. ${_stripLeadingOptionLabel(opt, label)}');
+          }
+        }
+        final combinedOpts = cell('options');
+        if (combinedOpts.isNotEmpty) {
+          buf.writeln(combinedOpts);
+        }
+        final ans = cell('answer');
+        if (ans.isNotEmpty) {
+          buf.writeln('参考答案：\n$ans');
+        }
+        final exp = cell('explanation');
+        if (exp.isNotEmpty) {
+          buf.writeln('解析：$exp');
+        }
+        blocks.add(buf.toString().trim());
+      }
+      if (blocks.isNotEmpty) {
+        return '\n${blocks.join('\n\n')}\n';
+      }
+    }
+
+    // 2-column Q&A / Term-Definition Word table without header
+    if (rows.every((r) => r.length == 2) && rows.length >= 2) {
+      final lines = <String>[];
+      for (var i = 0; i < rows.length; i++) {
+        final left = rows[i][0];
+        final right = rows[i][1];
+        if (left.isEmpty && right.isEmpty) continue;
+        if (right.isNotEmpty) {
+          lines.add('${i + 1}. $left\n参考答案：\n$right');
+        } else {
+          lines.add(left);
+        }
+      }
+      return '\n${lines.join('\n\n')}\n';
+    }
+
+    return rows.map((r) => r.where((c) => c.isNotEmpty).join(' | ')).join('\n');
+  }
+
+  static String? _xmlAttr(XmlElement el, String localName) {
+    for (final attr in el.attributes) {
+      if (attr.name.local == localName) return attr.value;
+    }
+    return null;
+  }
+
+  /// Handles `.doc` and `.rtf` files:
+  /// 1) HTML-exported `.doc` (common in Chinese exam websites)
+  /// 2) Word 2003 XML `.doc` (`<w:wordDocument>` / `<pkg:package>`)
+  /// 3) RTF `.doc` / `.rtf` (`{\rtf1...`)
+  /// 4) Legacy Word 97-2003 OLE2 binary `.doc` (`D0 CF 11 E0`) best-effort text scan
+  static ExtractedDocumentResult _extractLegacyDocOrRtfBytes(
+    Uint8List bytes, {
+    required String fileName,
+    required String ext,
+    required bool isOle2Magic,
+  }) {
+    if (!isOle2Magic) {
+      final decoded = _normalizeNewlines(decodeTextBytes(bytes)).trim();
+      final lowerPrefix = decoded.length > 400
+          ? decoded.substring(0, 400).toLowerCase()
+          : decoded.toLowerCase();
+
+      // Case A: Word 2003 XML saved as .doc
+      if (lowerPrefix.contains('<?xml') ||
+          lowerPrefix.contains('<w:worddocument') ||
+          lowerPrefix.contains('<pkg:package')) {
+        try {
+          final xmlDoc = XmlDocument.parse(decoded);
+          final paras = <String>[];
+          for (final p in xmlDoc.findAllElements('p', namespace: '*')) {
+            final t = _extractDocxInlineText(p).trim();
+            if (t.isNotEmpty) paras.add(t);
+          }
+          if (paras.isNotEmpty) {
+            return ExtractedDocumentResult(
+              text: paras.join('\n'),
+              fileName: fileName,
+              extension: ext,
+            );
+          }
+        } catch (_) {
+          // Fall through
+        }
+      }
+
+      // Case B: HTML saved with .doc extension
+      if (lowerPrefix.contains('<html') ||
+          lowerPrefix.contains('<!doctype') ||
+          lowerPrefix.contains('<body') ||
+          lowerPrefix.contains('<p>') ||
+          lowerPrefix.contains('<div')) {
+        final doc = html_parser.parse(decoded);
+        doc
+            .querySelectorAll('script, style, noscript, meta, link')
+            .forEach((e) => e.remove());
+        final lines = _extractLinesFromHtmlNode(doc.body ?? doc.documentElement);
+        return ExtractedDocumentResult(
+          text: lines,
+          fileName: fileName,
+          extension: ext,
+        );
+      }
+
+      // Case C: RTF saved as .doc or .rtf
+      if (decoded.startsWith(r'{\rtf')) {
+        final rtfText = _stripRtfToPlainText(decoded);
+        return ExtractedDocumentResult(
+          text: rtfText,
+          fileName: fileName,
+          extension: ext,
+        );
+      }
+
+      return ExtractedDocumentResult(
+        text: decoded,
+        fileName: fileName,
+        extension: ext,
+      );
+    }
+
+    // Case D: Binary OLE2 Compound Document (.doc Word 97-2003)
+    final extracted = _extractReadableTextFromOle2Doc(bytes);
+    if (extracted.trim().isEmpty) {
+      throw const FormatException(
+        '该文件为旧版二进制 .doc 格式，建议在 Word 或 WPS 中「另存为 .docx」后再导入以完整保留章节与排版',
+      );
+    }
+    return ExtractedDocumentResult(
+      text: extracted,
+      fileName: fileName,
+      extension: 'doc',
+      warnings: const [
+        '已从旧版 .doc 二进制文档提取文本；若存在少量排版缺失，可在 Word/WPS 另存为 .docx 导入',
+      ],
+    );
+  }
+
+  static String _extractLinesFromHtmlNode(html_dom.Node? node) {
+    if (node == null) return '';
+    final buf = StringBuffer();
+    const blockTags = {
+      'p',
+      'div',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'li',
+      'tr',
+      'br',
+      'section',
+      'article',
+    };
+
+    void walk(html_dom.Node n) {
+      if (n is html_dom.Text) {
+        buf.write(n.text.replaceAll(RegExp(r'[ \t\r\n]+'), ' '));
+        return;
+      }
+      if (n is html_dom.Element) {
+        final tag = n.localName?.toLowerCase() ?? '';
+        if (tag == 'br') {
+          buf.write('\n');
+          return;
+        }
+        if (tag == 'h1') buf.write('\n# ');
+        if (tag == 'h2') buf.write('\n## ');
+        if (tag == 'h3') buf.write('\n### ');
+        for (final c in n.nodes) {
+          walk(c);
+        }
+        if (tag == 'td' || tag == 'th') {
+          buf.write('  ');
+        } else if (blockTags.contains(tag)) {
+          buf.write('\n');
+        }
+      }
+    }
+
+    walk(node);
+    return buf
+        .toString()
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .join('\n');
+  }
+
+  static String _stripRtfToPlainText(String rtf) {
+    var s = rtf
+        .replaceAll(r'\par', '\n')
+        .replaceAll(r'\line', '\n')
+        .replaceAll(r'\tab', '  ');
+    // Decode \uNNNN? Unicode escapes
+    s = s.replaceAllMapped(RegExp(r'\\u(-?\d+)\??'), (m) {
+      var code = int.tryParse(m.group(1)!) ?? 32;
+      if (code < 0) code += 65536;
+      return String.fromCharCode(code);
+    });
+    // Strip fonttbl/colortbl/stylesheet header groups & remaining control words
+    s = s.replaceAll(
+      RegExp(r'\{\\\*?[a-z]+tbl[\s\S]*?\}', caseSensitive: false),
+      '',
+    );
+    s = s.replaceAll(RegExp(r"\\'[0-9a-fA-F]{2}"), '');
+    s = s.replaceAll(RegExp(r'\\[a-zA-Z]+-?\d* ?'), '');
+    s = s.replaceAll(RegExp(r'[{}]'), '');
+    return _normalizeNewlines(s)
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .join('\n');
+  }
+
+  /// Scans Word 97-2003 OLE2 binary bytes for UTF-16LE Chinese+ASCII runs.
+  static String _extractReadableTextFromOle2Doc(Uint8List bytes) {
+    final segments = <String>[];
+    for (final parity in [0, 1]) {
+      final buf = StringBuffer();
+      var cjkCount = 0;
+
+      void flush() {
+        final s = buf.toString().trim();
+        if (s.length >= 6 && cjkCount >= 2) {
+          segments.add(s);
+        }
+        buf.clear();
+        cjkCount = 0;
+      }
+
+      for (var i = parity; i + 1 < bytes.length; i += 2) {
+        final code = bytes[i] | (bytes[i + 1] << 8);
+        if (code == 0x000D || code == 0x000A) {
+          buf.write('\n');
+        } else if (code == 0x0009) {
+          buf.write('  ');
+        } else if ((code >= 0x0020 && code <= 0x007E) ||
+            (code >= 0x4E00 && code <= 0x9FFF) ||
+            (code >= 0x3000 && code <= 0x303F) ||
+            (code >= 0xFF01 && code <= 0xFF5E) ||
+            (code >= 0x2014 && code <= 0x2026) ||
+            (code >= 0x2460 && code <= 0x2473)) {
+          if (code >= 0x4E00 && code <= 0x9FFF) cjkCount++;
+          buf.writeCharCode(code);
+        } else {
+          flush();
+        }
+      }
+      flush();
+    }
+
+    if (segments.isEmpty) return '';
+    // Keep substantive segments containing Chinese text (filtering OLE property noise)
+    final filtered = segments
+        .where((s) => !s.contains('Microsoft Office') && !s.contains('Normal.dot'))
+        .toList();
+    return _normalizeNewlines(filtered.join('\n'))
+        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .trim();
   }
 
   static ExtractedDocumentResult _extractPdfBytes(
@@ -257,7 +985,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         .trim();
   }
 
-  /// Decodes UTF-8 (with or without BOM), UTF-16 LE/BE, or Latin-1 fallback.
+  /// Decodes UTF-8 (with or without BOM), UTF-16 LE/BE, GBK/GB18030, or Latin-1.
   static String decodeTextBytes(Uint8List bytes) {
     if (bytes.isEmpty) return '';
 
@@ -292,13 +1020,23 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return String.fromCharCodes(units);
     }
 
+    // Strict UTF-8 first
     try {
       return utf8.decode(bytes, allowMalformed: false);
     } on FormatException {
-      // Graceful fallback for non-strict UTF-8 or single-byte encodings
+      // Non-UTF-8 bytes (very common for Chinese Windows GBK/GB2312 .json/.csv/.txt)
+      try {
+        final gbkDecoded = gbk.decode(bytes, allowMalformed: true);
+        final replacementCount = '\uFFFD'.allMatches(gbkDecoded).length;
+        if (replacementCount * 10 <= gbkDecoded.length) {
+          return gbkDecoded;
+        }
+      } catch (_) {
+        // Fallback below
+      }
+
       final malformedDecoded = utf8.decode(bytes, allowMalformed: true);
-      final replacementCount =
-          '\uFFFD'.allMatches(malformedDecoded).length;
+      final replacementCount = '\uFFFD'.allMatches(malformedDecoded).length;
       if (replacementCount * 4 > bytes.length) {
         return latin1.decode(bytes);
       }
@@ -376,19 +1114,28 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 
   static ImportFormat detectFormat(String content, {String? fileName}) {
     final lowerName = (fileName ?? '').trim().toLowerCase();
-    if (lowerName.endsWith('.json')) return ImportFormat.json;
+    if (lowerName.endsWith('.json') || lowerName.endsWith('.jsonl')) {
+      return ImportFormat.json;
+    }
     if (lowerName.endsWith('.csv') || lowerName.endsWith('.tsv')) {
       return ImportFormat.csv;
     }
+    if (lowerName.endsWith('.docx') ||
+        lowerName.endsWith('.doc') ||
+        lowerName.endsWith('.pdf')) {
+      return ImportFormat.txtOrMarkdown;
+    }
 
     final trimmed = _stripMarkdownCodeFence(content.trim());
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-        (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-      try {
-        jsonDecode(trimmed);
+    if (_looksLikeJsonOrJsonl(trimmed)) {
+      final (decoded, _) = _lenientJsonDecode(trimmed);
+      if (decoded != null) {
         return ImportFormat.json;
-      } catch (_) {
-        // Fall through if brackets are part of Markdown/TXT like "[单选题] ..."
+      }
+      // Even if syntax has an error, if it clearly starts with JSON object/array syntax,
+      // route to JSON parser so the user receives a clear JSON syntax diagnostic!
+      if (RegExp(r'^[\[\{]\s*["“‘\{\[]').hasMatch(trimmed)) {
+        return ImportFormat.json;
       }
     }
 
@@ -403,6 +1150,31 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     return ImportFormat.txtOrMarkdown;
   }
 
+  static bool _looksLikeJsonOrJsonl(String trimmed) {
+    if (trimmed.isEmpty) return false;
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      return true;
+    }
+    // JSON wrapped in JS assignment e.g. `const questions = [...]` or `export default [...]`
+    if (RegExp(
+      r'^(?:export\s+default|(?:const|let|var)\s+\w+\s*=)\s*[\[\{]',
+    ).hasMatch(trimmed)) {
+      return true;
+    }
+    // JSONL: multiple lines each starting with `{` and ending with `}`
+    final nonEmptyLines = trimmed
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (nonEmptyLines.length >= 2 &&
+        nonEmptyLines.every((l) => l.startsWith('{') && l.endsWith('}'))) {
+      return true;
+    }
+    return false;
+  }
+
   static bool _looksLikeCsv(String content) {
     final lines = content
         .split('\n')
@@ -412,7 +1184,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     if (lines.isEmpty) return false;
 
     final firstLine = lines.first;
-    // Never classify Markdown headings, chapter lines, or numbered questions as CSV
     if (RegExp(
       r'^(?:#{1,6}\s|>\s|第\s*[0-9一二三四五六七八九十百零]+\s*[章节篇单元]|(?:\d+[\.\、\)]|[\(\[【][^\]】\)]+[\]】\)]|Q\d*[:：\.]))',
       caseSensitive: false,
@@ -420,7 +1191,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return false;
     }
 
-    // Check if first row contains recognizable CSV header tokens separated by comma/tab/semicolon
     for (final delim in [',', '\t', ';']) {
       if (!firstLine.contains(delim)) continue;
       final headerCells = firstLine
@@ -433,7 +1203,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       }
     }
 
-    // Check strict multi-row uniform 2+ column CSV without TXT markers
     if (lines.length >= 2 && firstLine.contains(',')) {
       final txtMarkerLines = lines.where((l) {
         return RegExp(
@@ -530,18 +1299,26 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 
   static String _stripMarkdownCodeFence(String raw) {
     final trimmed = raw.trim();
-    final fenceMatch = RegExp(
-      r'^```(?:json|csv|markdown|md|txt)?\s*\n([\s\S]*?)\n```$',
+    final exactFence = RegExp(
+      r'^```(?:json|jsonl|csv|markdown|md|txt|javascript|js)?\s*\n([\s\S]*?)\n```$',
       caseSensitive: false,
     ).firstMatch(trimmed);
-    if (fenceMatch != null) {
-      return fenceMatch.group(1)!.trim();
+    if (exactFence != null) {
+      return exactFence.group(1)!.trim();
+    }
+    // Embedded code fence inside surrounding AI explanation text
+    final embeddedFence = RegExp(
+      r'```(?:json|jsonl)\s*\n([\s\S]*?)\n```',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (embeddedFence != null) {
+      return embeddedFence.group(1)!.trim();
     }
     return trimmed;
   }
 
   // ---------------------------------------------------------------------------
-  // 1. JSON Parser
+  // 1. Universal Resilient JSON Parser (All Dialects & Nested Schemas)
   // ---------------------------------------------------------------------------
 
   static ImportParseResult parseJson(
@@ -549,67 +1326,304 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     String defaultDeckId = 'imported_deck',
   }) {
     final cleaned = _stripMarkdownCodeFence(_normalizeNewlines(rawJson));
-    final dynamic decoded;
-    try {
-      decoded = jsonDecode(cleaned);
-    } catch (e) {
+    final (decodedRaw, decodeError) = _lenientJsonDecode(cleaned);
+
+    if (decodedRaw == null) {
       return ImportParseResult(
         questions: const [],
         detectedFormat: ImportFormat.json,
-        warnings: ['JSON 语法解析失败：$e'],
+        warnings: [
+          'JSON 语法解析失败（请检查括号、引号或逗号是否完整）：${decodeError ?? '格式有误'}',
+        ],
       );
+    }
+
+    // Unwrap double-encoded JSON strings (e.g. `json.dumps(json.dumps(data))`)
+    dynamic decoded = decodedRaw;
+    if (decoded is String) {
+      final (inner, _) = _lenientJsonDecode(decoded);
+      if (inner != null) decoded = inner;
+    }
+
+    // Fallback if decoded JSON is actually a single big Markdown/TXT string
+    if (decoded is String && decoded.trim().isNotEmpty) {
+      return parseTxtOrMarkdown(decoded, defaultDeckId: defaultDeckId);
     }
 
     String? title;
     String? category;
     String? subtitle;
-    List<dynamic> rawList = const [];
+    final questions = <Question>[];
+    final warnings = <String>[];
+    final seenSampleKeys = <String>{};
 
-    if (decoded is List) {
-      rawList = decoded;
-    } else if (decoded is Map) {
-      final map = Map<String, dynamic>.from(decoded);
-      if (map['deck'] is Map) {
-        final deckMap = Map<String, dynamic>.from(map['deck'] as Map);
-        title = _nonEmptyStr(deckMap['title'] ?? deckMap['name']);
-        category = _nonEmptyStr(deckMap['category']);
-        subtitle = _nonEmptyStr(deckMap['subtitle'] ?? deckMap['description']);
-        rawList = (deckMap['questions'] as List?) ?? const [];
-      } else if (map['questions'] is List) {
-        title = _nonEmptyStr(map['title'] ?? map['name']);
-        category = _nonEmptyStr(map['category']);
-        subtitle = _nonEmptyStr(map['subtitle'] ?? map['description']);
-        rawList = map['questions'] as List;
-      } else if (map['items'] is List || map['data'] is List) {
-        title = _nonEmptyStr(map['title'] ?? map['name']);
-        category = _nonEmptyStr(map['category']);
-        rawList = (map['items'] ?? map['data']) as List;
-      } else if (map.containsKey('stem') ||
-          map.containsKey('question') ||
-          map.containsKey('title')) {
-        rawList = [map];
+    void extractDeckMetadata(Map<String, dynamic> map) {
+      title ??= _lookupMapString(map, const [
+        'decktitle',
+        'bankname',
+        'banktitle',
+        'papername',
+        'papertitle',
+        'coursename',
+        'subjectname',
+        '题库名称',
+        '题库名',
+        '试卷名称',
+        '试卷标题',
+        '科目名称',
+      ]);
+      // Only take generic `title` / `name` as deck title if this object is a container, not a single question
+      if (_isContainerMap(map)) {
+        title ??= _lookupMapString(map, const [
+          'title',
+          'name',
+          'course',
+          'subject',
+          '标题',
+          '名称',
+          '科目',
+        ]);
+      }
+      category ??= _lookupMapString(map, const [
+        'category',
+        'tag',
+        'group',
+        '分类',
+        '类别',
+      ]);
+      subtitle ??= _lookupMapString(map, const [
+        'subtitle',
+        'description',
+        'summary',
+        'intro',
+        '简介',
+        '副标题',
+        '说明',
+      ]);
+    }
+
+    void collectNode(
+      dynamic node, {
+      String? inheritedChapter,
+      QuestionType? inheritedType,
+      int depth = 0,
+    }) {
+      if (node == null || depth > 12) return;
+
+      if (node is List) {
+        if (node.isEmpty) return;
+
+        // Case A: 2D Table Array `[ ["题目", "答案"], ["...", "..."] ]`
+        if (node.every((e) => e is List)) {
+          final tableRows = node
+              .cast<List>()
+              .map((r) => r.map((c) => (c ?? '').toString().trim()).toList())
+              .where((r) => r.any((c) => c.isNotEmpty))
+              .toList();
+          if (tableRows.isNotEmpty) {
+            final colMap = _detectCsvHeaderMapping(tableRows.first);
+            final startIdx = colMap != null ? 1 : 0;
+            for (var r = startIdx; r < tableRows.length; r++) {
+              final q = colMap != null
+                  ? _questionFromMappedCsvRow(
+                      tableRows[r],
+                      colMap,
+                      index: questions.length,
+                      defaultDeckId: defaultDeckId,
+                    )
+                  : _questionFromHeaderlessCsvRow(
+                      tableRows[r],
+                      index: questions.length,
+                      defaultDeckId: defaultDeckId,
+                    );
+              if (q != null) {
+                questions.add(
+                  _applyInheritedContext(q, inheritedChapter, inheritedType),
+                );
+              }
+            }
+          }
+          return;
+        }
+
+        // Case B: List of objects or nested lists
+        for (final item in node) {
+          collectNode(
+            item,
+            inheritedChapter: inheritedChapter,
+            inheritedType: inheritedType,
+            depth: depth + 1,
+          );
+        }
+        return;
+      }
+
+      if (node is Map) {
+        final map = Map<String, dynamic>.from(
+          node.map((k, v) => MapEntry(k.toString(), v)),
+        );
+        if (map.isEmpty) return;
+
+        for (final k in map.keys.take(10)) {
+          seenSampleKeys.add(k);
+        }
+
+        if (depth <= 2) {
+          extractDeckMetadata(map);
+        }
+
+        // Case 1: Pandas `orient='split'` / tabular `{ "columns": [...], "data": [[...]] }`
+        final splitRows = _tryTransposeSplitTableJson(map);
+        if (splitRows != null) {
+          collectNode(
+            splitRows,
+            inheritedChapter: inheritedChapter,
+            inheritedType: inheritedType,
+            depth: depth + 1,
+          );
+          return;
+        }
+
+        // Case 2: Pandas default `df.to_json()` (`orient='columns'`):
+        // `{ "题目": {"0": "...", "1": "..."}, "答案": {"0": "...", "1": "..."} }`
+        // or `{ "题目": ["...", "..."], "答案": ["...", "..."] }`
+        final columnarRows = _tryTransposeColumnarJson(map);
+        if (columnarRows != null) {
+          collectNode(
+            columnarRows,
+            inheritedChapter: inheritedChapter,
+            inheritedType: inheritedType,
+            depth: depth + 1,
+          );
+          return;
+        }
+
+        // Case 3: Check if this Map is a Container holding child question collections
+        // (e.g. Deck, API response `{code, data: {list: [...]}}`, Chapter `{name: "第1章", questions: [...]}`)
+        if (_isContainerMap(map)) {
+          final containerChapter =
+              _extractContainerChapterName(map) ?? inheritedChapter;
+          final containerType =
+              _extractExplicitTypeFromRaw(
+                _lookupMapString(map, _typeAliases),
+              ) ??
+              inheritedType;
+
+          var traversedChildCollection = false;
+          for (final entry in map.entries) {
+            final val = entry.value;
+            if (val is List || val is Map) {
+              final keyTrimmed = entry.key.trim();
+              final keyAsType = _tryParseStrictQuestionTypeKey(keyTrimmed);
+              final nextType = keyAsType ?? containerType;
+              final nextChapter =
+                  (keyAsType == null &&
+                      !_isGenericContainerKey(keyTrimmed) &&
+                      !RegExp(r'^\d+$').hasMatch(keyTrimmed))
+                  ? keyTrimmed
+                  : containerChapter;
+
+              final before = questions.length;
+              collectNode(
+                val,
+                inheritedChapter: nextChapter,
+                inheritedType: nextType,
+                depth: depth + 1,
+              );
+              if (questions.length > before) {
+                traversedChildCollection = true;
+              }
+            }
+          }
+          if (traversedChildCollection) return;
+        }
+
+        // Case 4: Try parsing this Map directly as a single Question object!
+        final directQuestion = _questionFromFlexibleJson(
+          map,
+          index: questions.length,
+          defaultDeckId: defaultDeckId,
+          inheritedChapter: inheritedChapter,
+          inheritedType: inheritedType,
+        );
+        if (directQuestion != null) {
+          questions.add(directQuestion);
+          return;
+        }
+
+        // Case 5: Dictionary of `id -> QuestionMap` (e.g. `{"0": {...}, "1": {...}}`)
+        // or `chapterName -> List/Map`
+        var foundNested = false;
+        for (final entry in map.entries) {
+          final v = entry.value;
+          if (v is List || v is Map) {
+            final keyTrimmed = entry.key.trim();
+            final keyAsType = _tryParseStrictQuestionTypeKey(keyTrimmed);
+            final nextChapter =
+                (keyAsType == null &&
+                    !_isGenericContainerKey(keyTrimmed) &&
+                    !RegExp(r'^\d+$').hasMatch(keyTrimmed))
+                ? keyTrimmed
+                : inheritedChapter;
+            final before = questions.length;
+            collectNode(
+              v,
+              inheritedChapter: nextChapter,
+              inheritedType: keyAsType ?? inheritedType,
+              depth: depth + 1,
+            );
+            if (questions.length > before) {
+              foundNested = true;
+            }
+          }
+        }
+        if (foundNested) return;
+
+        // Case 6: Simple Key-Value Flashcard dictionary `{"问题1？": "答案1", "问题2？": "答案2"}`
+        if (depth == 0 &&
+            map.entries.every(
+              (e) =>
+                  e.value is String || e.value is num || e.value is bool,
+            )) {
+          final kvQuestions = <Question>[];
+          for (final entry in map.entries) {
+            final k = entry.key.trim();
+            final v = (entry.value ?? '').toString().trim();
+            if (k.isEmpty ||
+                v.isEmpty ||
+                _isMetadataOnlyKey(_normalizeJsonKey(k))) {
+              continue;
+            }
+            kvQuestions.add(
+              _buildNormalizedQuestion(
+                id: '${defaultDeckId}_q_${questions.length + kvQuestions.length}',
+                deckId: defaultDeckId,
+                chapter: inheritedChapter ?? '默认章节',
+                orderIndex: questions.length + kvQuestions.length,
+                explicitType: inheritedType,
+                stem: k,
+                options: const [],
+                explicitCorrectLabels: const [],
+                rawAnswerText: v,
+                explicitAnswerPoints: const [],
+                explanation: '',
+              ),
+            );
+          }
+          if (kvQuestions.isNotEmpty) {
+            questions.addAll(kvQuestions);
+          }
+        }
       }
     }
 
-    final questions = <Question>[];
-    final warnings = <String>[];
+    collectNode(decoded);
 
-    for (var i = 0; i < rawList.length; i++) {
-      final item = rawList[i];
-      if (item is! Map) {
-        warnings.add('第 ${i + 1} 项不是有效的 JSON 对象，已跳过');
-        continue;
-      }
-      final q = _questionFromFlexibleJson(
-        Map<String, dynamic>.from(item),
-        index: questions.length,
-        defaultDeckId: defaultDeckId,
-      );
-      if (q != null) {
-        questions.add(q);
-      } else {
-        warnings.add('第 ${i + 1} 项缺少有效题干，已跳过');
-      }
+    if (questions.isEmpty) {
+      final keyHint = seenSampleKeys.isEmpty
+          ? ''
+          : '（检测到的 JSON 字段：${seenSampleKeys.take(8).join(', ')}）';
+      warnings.add('JSON 解析成功，但未识别出有效题目字段$keyHint。请确保包含题干（如 question / stem / 题目 / 题干）等字段');
     }
 
     return ImportParseResult(
@@ -622,46 +1636,1002 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     );
   }
 
+  static Question _applyInheritedContext(
+    Question q,
+    String? inheritedChapter,
+    QuestionType? inheritedType,
+  ) {
+    var out = q;
+    if (inheritedChapter != null &&
+        inheritedChapter.trim().isNotEmpty &&
+        (out.chapter.isEmpty || out.chapter == '默认章节')) {
+      out = out.copyWith(chapter: inheritedChapter.trim());
+    }
+    if (inheritedType != null &&
+        out.type == QuestionType.thinking &&
+        !inheritedType.isObjective) {
+      out = out.copyWith(type: inheritedType);
+    }
+    return out;
+  }
+
+  /// Lenient JSON decoder handling strict JSON, JSONL/NDJSON, JS wrappers,
+  /// comments, trailing commas, iOS smart quotes (`“` `”`), raw newlines in strings,
+  /// and single-quoted Python/JS dicts.
+  static (dynamic, String?) _lenientJsonDecode(String input) {
+    var s = input.trim();
+    if (s.isEmpty) return (null, '内容为空');
+
+    // 1. Fast path: standard strict JSON
+    try {
+      return (jsonDecode(s), null);
+    } catch (_) {
+      // Continue to smart repair stages
+    }
+
+    // 2. Strip JS assignment wrapper e.g. `export default [...]` or `const bank = {...};`
+    s = s
+        .replaceFirst(
+          RegExp(r'^(?:export\s+default|(?:const|let|var)\s+\w+\s*=)\s*'),
+          '',
+        )
+        .replaceFirst(RegExp(r';\s*$'), '')
+        .trim();
+
+    // Extract outermost `[...]` or `{...}` if extra surrounding prose exists
+    if (!s.startsWith('{') && !s.startsWith('[')) {
+      final firstBrace = s.indexOf('{');
+      final firstBracket = s.indexOf('[');
+      int start = -1;
+      if (firstBrace >= 0 && firstBracket >= 0) {
+        start = firstBrace < firstBracket ? firstBrace : firstBracket;
+      } else if (firstBrace >= 0) {
+        start = firstBrace;
+      } else if (firstBracket >= 0) {
+        start = firstBracket;
+      }
+      if (start >= 0) {
+        final closeChar = s[start] == '[' ? ']' : '}';
+        final end = s.lastIndexOf(closeChar);
+        if (end > start) {
+          s = s.substring(start, end + 1).trim();
+          try {
+            return (jsonDecode(s), null);
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 3. JSONL / NDJSON (one JSON object per line) or concatenated `{...}\n{...}`
+    final nonEmptyLines = s
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('//') && !l.startsWith('#'))
+        .toList();
+    if (nonEmptyLines.length >= 2 &&
+        nonEmptyLines.every(
+          (l) =>
+              l.startsWith('{') &&
+              (l.endsWith('}') || l.endsWith('},')),
+        )) {
+      final items = <dynamic>[];
+      var allOk = true;
+      for (final line in nonEmptyLines) {
+        final cleanLine = line.endsWith(',')
+            ? line.substring(0, line.length - 1).trim()
+            : line;
+        final (obj, _) = _decodeRepairedSingleJson(cleanLine);
+        if (obj != null) {
+          items.add(obj);
+        } else {
+          allOk = false;
+          break;
+        }
+      }
+      if (allOk && items.isNotEmpty) {
+        return (items, null);
+      }
+    }
+
+    // 4. Repair JSONC comments, iOS smart quotes, trailing commas & raw string newlines
+    return _decodeRepairedSingleJson(s);
+  }
+
+  static (dynamic, String?) _decodeRepairedSingleJson(String raw) {
+    try {
+      return (jsonDecode(raw), null);
+    } catch (_) {}
+
+    // Normalize iOS Smart Quotes (`“` `”` -> `"` when used as JSON delimiters)
+    var candidate = raw;
+    if (!candidate.contains('"') &&
+        (candidate.contains('“') || candidate.contains('”'))) {
+      candidate = candidate.replaceAll('“', '"').replaceAll('”', '"');
+    } else if (RegExp(r'[\{\[,\s][“”][^“”"]+[“”]\s*:').hasMatch(candidate)) {
+      candidate = candidate.replaceAll('“', '"').replaceAll('”', '"');
+    }
+    // Full-width colons/commas outside strings when someone typed JSON with Chinese IME
+    candidate = _repairJsonTokens(candidate);
+
+    try {
+      return (jsonDecode(candidate), null);
+    } catch (firstErr) {
+      // Fallback for single-quoted Python/JS dicts `[{'question': '...', 'answer': '...'}]`
+      if (candidate.contains("'")) {
+        final singleConverted = _convertSingleQuotedJson(candidate);
+        final repairedSingle = _repairJsonTokens(singleConverted);
+        try {
+          return (jsonDecode(repairedSingle), null);
+        } catch (_) {}
+      }
+      return (null, firstErr.toString());
+    }
+  }
+
+  /// Strips `//` and `/* */` comments outside strings, escapes raw newlines/tabs
+  /// inside double-quoted strings, and removes trailing commas before `}` or `]`.
+  static String _repairJsonTokens(String src) {
+    final buf = StringBuffer();
+    var inString = false;
+    var i = 0;
+
+    while (i < src.length) {
+      final ch = src[i];
+
+      if (inString) {
+        if (ch == r'\') {
+          if (i + 1 < src.length) {
+            buf.write(ch);
+            buf.write(src[i + 1]);
+            i += 2;
+            continue;
+          }
+        } else if (ch == '"') {
+          inString = false;
+          buf.write(ch);
+          i++;
+          continue;
+        } else if (ch == '\n') {
+          buf.write(r'\n');
+          i++;
+          continue;
+        } else if (ch == '\t') {
+          buf.write(r'\t');
+          i++;
+          continue;
+        }
+        buf.write(ch);
+        i++;
+        continue;
+      }
+
+      // Outside string: strip comments
+      if (ch == '/' && i + 1 < src.length) {
+        if (src[i + 1] == '/') {
+          i += 2;
+          while (i < src.length && src[i] != '\n') {
+            i++;
+          }
+          continue;
+        } else if (src[i + 1] == '*') {
+          i += 2;
+          while (i + 1 < src.length && !(src[i] == '*' && src[i + 1] == '/')) {
+            i++;
+          }
+          i += 2;
+          continue;
+        }
+      }
+
+      if (ch == '"') {
+        inString = true;
+        buf.write(ch);
+        i++;
+        continue;
+      }
+
+      // Python True/False/None tokens outside strings
+      if (src.startsWith('True', i) && _isTokenBoundary(src, i - 1, i + 4)) {
+        buf.write('true');
+        i += 4;
+        continue;
+      }
+      if (src.startsWith('False', i) && _isTokenBoundary(src, i - 1, i + 5)) {
+        buf.write('false');
+        i += 5;
+        continue;
+      }
+      if (src.startsWith('None', i) && _isTokenBoundary(src, i - 1, i + 4)) {
+        buf.write('null');
+        i += 4;
+        continue;
+      }
+
+      buf.write(ch);
+      i++;
+    }
+
+    // Remove trailing commas before `}` or `]` (loop handles nested `}, ], }`)
+    var out = buf.toString();
+    final trailingCommaRe = RegExp(r',\s*([\}\]])');
+    while (trailingCommaRe.hasMatch(out)) {
+      out = out.replaceAllMapped(trailingCommaRe, (m) => m.group(1)!);
+    }
+    return out;
+  }
+
+  static bool _isTokenBoundary(String s, int before, int after) {
+    final okBefore =
+        before < 0 || !RegExp(r'[A-Za-z0-9_]').hasMatch(s[before]);
+    final okAfter =
+        after >= s.length || !RegExp(r'[A-Za-z0-9_]').hasMatch(s[after]);
+    return okBefore && okAfter;
+  }
+
+  static String _convertSingleQuotedJson(String src) {
+    final buf = StringBuffer();
+    var inSingle = false;
+    var inDouble = false;
+    var i = 0;
+
+    while (i < src.length) {
+      final ch = src[i];
+      if (inDouble) {
+        if (ch == r'\' && i + 1 < src.length) {
+          buf.write(ch);
+          buf.write(src[i + 1]);
+          i += 2;
+          continue;
+        }
+        if (ch == '"') inDouble = false;
+        buf.write(ch);
+        i++;
+        continue;
+      }
+      if (inSingle) {
+        if (ch == r'\' && i + 1 < src.length) {
+          final next = src[i + 1];
+          if (next == "'") {
+            buf.write("'");
+          } else {
+            buf.write(ch);
+            buf.write(next);
+          }
+          i += 2;
+          continue;
+        }
+        if (ch == '"') {
+          buf.write(r'\"');
+          i++;
+          continue;
+        }
+        if (ch == "'") {
+          inSingle = false;
+          buf.write('"');
+          i++;
+          continue;
+        }
+        buf.write(ch);
+        i++;
+        continue;
+      }
+      if (ch == '"') {
+        inDouble = true;
+        buf.write(ch);
+      } else if (ch == "'" || ch == '‘' || ch == '’') {
+        inSingle = true;
+        buf.write('"');
+      } else {
+        buf.write(ch);
+      }
+      i++;
+    }
+    return buf.toString();
+  }
+
+  /// Detects Pandas `orient='split'` (`{"columns": [...], "data": [[...]]}`)
+  /// or `{"headers": [...], "rows": [[...]]}`.
+  static List<Map<String, dynamic>>? _tryTransposeSplitTableJson(
+    Map<String, dynamic> map,
+  ) {
+    final cols = map['columns'] ?? map['headers'] ?? map['fields'];
+    final rows = map['data'] ?? map['rows'] ?? map['values'];
+    if (cols is List &&
+        cols.isNotEmpty &&
+        rows is List &&
+        rows.isNotEmpty &&
+        rows.every((r) => r is List)) {
+      final colNames = cols.map((c) => c.toString().trim()).toList();
+      final result = <Map<String, dynamic>>[];
+      for (final r in rows.cast<List>()) {
+        final item = <String, dynamic>{};
+        for (var i = 0; i < colNames.length && i < r.length; i++) {
+          item[colNames[i]] = r[i];
+        }
+        result.add(item);
+      }
+      return result;
+    }
+    return null;
+  }
+
+  /// Detects Pandas default `df.to_json()` (`orient='columns'`):
+  /// `{ "题目": {"0": "...", "1": "..."}, "答案": {"0": "...", "1": "..."} }`
+  /// or `{ "题目": ["...", "..."], "答案": ["...", "..."] }`.
+  static List<Map<String, dynamic>>? _tryTransposeColumnarJson(
+    Map<String, dynamic> map,
+  ) {
+    if (map.length < 2) return null;
+    final normKeys = map.keys.map(_normalizeJsonKey).toSet();
+    final hasStemCol = normKeys.any(_primaryStemAliases.contains);
+    if (!hasStemCol) return null;
+
+    // Variant A: Each column is a Map of rowIndex -> cellValue
+    if (map.values.every((v) => v is Map)) {
+      final rowIds = <String>{};
+      for (final v in map.values.cast<Map>()) {
+        for (final rk in v.keys) {
+          rowIds.add(rk.toString());
+        }
+      }
+      if (rowIds.isEmpty) return null;
+      final orderedRowIds = rowIds.toList();
+      final rows = <Map<String, dynamic>>[];
+      for (final rid in orderedRowIds) {
+        final row = <String, dynamic>{};
+        for (final entry in map.entries) {
+          final colMap = entry.value as Map;
+          row[entry.key] = colMap[rid] ?? colMap[int.tryParse(rid)];
+        }
+        rows.add(row);
+      }
+      return rows;
+    }
+
+    // Variant B: Each column is a List of equal length (and not a single question!)
+    if (map.values.every((v) => v is List)) {
+      final lengths = map.values.cast<List>().map((l) => l.length).toSet();
+      if (lengths.length == 1 && lengths.first >= 1) {
+        final count = lengths.first;
+        // Make sure values inside the stem column are Strings, not nested Question Maps
+        final firstList = map.values.first as List;
+        if (firstList.isNotEmpty && firstList.first is Map) return null;
+        final rows = <Map<String, dynamic>>[];
+        for (var i = 0; i < count; i++) {
+          final row = <String, dynamic>{};
+          for (final entry in map.entries) {
+            row[entry.key] = (entry.value as List)[i];
+          }
+          rows.add(row);
+        }
+        return rows;
+      }
+    }
+
+    return null;
+  }
+
+  static String _normalizeJsonKey(String key) {
+    return key
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\s_\-\.]+'), '');
+  }
+
+  static const Set<String> _containerChildKeys = {
+    'deck',
+    'decks',
+    'questions',
+    'questionlist',
+    'items',
+    'data',
+    'list',
+    'records',
+    'rows',
+    'cards',
+    'flashcards',
+    'problems',
+    'quizzes',
+    'exercises',
+    'results',
+    'result',
+    'payload',
+    'chapters',
+    'sections',
+    'units',
+    'modules',
+    'parts',
+    'groups',
+    'papers',
+    'subjects',
+    'bank',
+    '题库',
+    '题目列表',
+    '试题列表',
+    '数据',
+    '列表',
+    '章节',
+    '章节列表',
+    '大题',
+    '题型列表',
+  };
+
+  static const Set<String> _primaryStemAliases = {
+    'stem',
+    'question',
+    'questiontext',
+    'questiontitle',
+    'questionstem',
+    'questioncontent',
+    'questionbody',
+    'q',
+    'prompt',
+    'problem',
+    'ask',
+    'query',
+    'front',
+    'cardfront',
+    'term',
+    'word',
+    'keyword',
+    'concept',
+    'topic',
+    'subject',
+    'heading',
+    '题干',
+    '题目',
+    '题目内容',
+    '题面',
+    '试题',
+    '问题',
+    '问',
+    '设问',
+    '考点',
+    '名词',
+    '词条',
+    '正面',
+    '卡片正面',
+    'timu',
+    'tigan',
+    'wenti',
+    'shiti',
+  };
+
+  static const List<String> _secondaryStemAliases = [
+    'title',
+    'content',
+    'text',
+    'body',
+    'name',
+    '标题',
+    '名称',
+    '内容',
+    'description',
+    'desc',
+  ];
+
+  static const List<String> _chapterAliases = [
+    'chapter',
+    'chaptername',
+    'chaptertitle',
+    'section',
+    'sectionname',
+    'unit',
+    'module',
+    'lesson',
+    'part',
+    'tag',
+    'category',
+    'course',
+    '章节',
+    '所属章节',
+    '章节名称',
+    '章',
+    '节',
+    '单元',
+    '模块',
+    '篇',
+    '分类',
+    '科目',
+    'zhangjie',
+  ];
+
+  static const List<String> _typeAliases = [
+    'type',
+    'questiontype',
+    'qtype',
+    'kind',
+    'typename',
+    'categorytype',
+    'mode',
+    'style',
+    '题型',
+    '题目类型',
+    '试题类型',
+    '类型',
+    'tixing',
+  ];
+
+  static const List<String> _optionsListAliases = [
+    'options',
+    'option',
+    'choices',
+    'choice',
+    'candidates',
+    'optionlist',
+    'choicelist',
+    'selects',
+    'selections',
+    'items',
+    '选项',
+    '候选项',
+    '备选项',
+    '选项列表',
+    '选项内容',
+    'xuanxiang',
+  ];
+
+  static const List<String> _correctAnswerAliases = [
+    'correctoptionlabels',
+    'correctoptions',
+    'correctoption',
+    'correct',
+    'correctanswer',
+    'rightanswer',
+    'trueanswer',
+    'right',
+    'answerkey',
+    'key',
+    '正确答案',
+    '标准答案',
+    'zhengquedaan',
+  ];
+
+  static const List<String> _answerTextAliases = [
+    'answertext',
+    'answer',
+    'ans',
+    'a',
+    'referenceanswer',
+    'refanswer',
+    'standardanswer',
+    'stdanswer',
+    'solution',
+    'reply',
+    'response',
+    'back',
+    'cardback',
+    'definition',
+    'meaning',
+    'result',
+    'output',
+    'target',
+    '答案',
+    '参考答案',
+    '答案内容',
+    '回答',
+    '解答',
+    '答',
+    '背面',
+    '卡片背面',
+    '释义',
+    '解释',
+    'daan',
+    'cankaodaan',
+  ];
+
+  static const List<String> _answerPointsAliases = [
+    'answerpoints',
+    'points',
+    'keypoints',
+    'bullets',
+    'subpoints',
+    'steps',
+    '要点',
+    '答案要点',
+    '得分点',
+    '分点',
+    '采分点',
+    '核心要点',
+  ];
+
+  static const List<String> _explanationAliases = [
+    'explanation',
+    'analysis',
+    'parse',
+    'detail',
+    'reason',
+    'rationale',
+    'hint',
+    'comment',
+    'remark',
+    'mnemonic',
+    'tip',
+    'summary',
+    '解析',
+    '答案解析',
+    '试题解析',
+    '题目解析',
+    '详解',
+    '说明',
+    '分析',
+    '提示',
+    '助记',
+    '口诀',
+    '记忆口诀',
+    '备注',
+    'jiexi',
+  ];
+
+  static bool _isGenericContainerKey(String rawKey) {
+    final norm = _normalizeJsonKey(rawKey);
+    return _containerChildKeys.contains(norm) ||
+        _containerChildKeys.contains(rawKey.trim());
+  }
+
+  static bool _isMetadataOnlyKey(String normKey) {
+    const meta = {
+      'id',
+      'uid',
+      'uuid',
+      'code',
+      'status',
+      'msg',
+      'message',
+      'version',
+      'total',
+      'count',
+      'page',
+      'pagesize',
+      'createdat',
+      'updatedat',
+      'timestamp',
+    };
+    return meta.contains(normKey);
+  }
+
+  static QuestionType? _tryParseStrictQuestionTypeKey(String raw) {
+    final s = raw.trim().toLowerCase().replaceAll(RegExp(r'[\s_\-]+'), '');
+    if (s.isEmpty) return null;
+    if ({
+      '单选题',
+      '单选',
+      '选择题',
+      'single',
+      'singlechoice',
+      'radio',
+    }.contains(s)) {
+      return QuestionType.singleChoice;
+    }
+    if ({
+      '多选题',
+      '多选',
+      '不定项',
+      '不定项选择题',
+      'multi',
+      'multiple',
+      'multiplechoice',
+      'multichoice',
+      'checkbox',
+    }.contains(s)) {
+      return QuestionType.multipleChoice;
+    }
+    if ({
+      '判断题',
+      '判断',
+      '是非题',
+      '是非',
+      'truefalse',
+      'tf',
+      'bool',
+      'boolean',
+      'judge',
+    }.contains(s)) {
+      return QuestionType.trueFalse;
+    }
+    if ({'填空题', '填空', 'fill', 'fillblank', 'blank', 'cloze'}.contains(s)) {
+      return QuestionType.fillBlank;
+    }
+    if ({
+      '名词解释',
+      '名词',
+      '概念题',
+      '术语',
+      'term',
+      'termdefinition',
+      'definition',
+    }.contains(s)) {
+      return QuestionType.termDefinition;
+    }
+    if ({'思考题', '思考', 'thinking', 'reflection'}.contains(s)) {
+      return QuestionType.thinking;
+    }
+    if ({
+      '简答题',
+      '简答',
+      '问答题',
+      '问答',
+      '论述题',
+      '论述',
+      '主观题',
+      '解答题',
+      '综合题',
+      '案例分析题',
+      'shortanswer',
+      'essay',
+      'qa',
+      'subjective',
+    }.contains(s)) {
+      return QuestionType.shortAnswer;
+    }
+    return null;
+  }
+
+  static QuestionType? _extractExplicitTypeFromRaw(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final strict = _tryParseStrictQuestionTypeKey(raw);
+    if (strict != null) return strict;
+    // Common numeric question type codes in Chinese exam databases
+    switch (raw.trim()) {
+      case '1':
+        return QuestionType.singleChoice;
+      case '2':
+        return QuestionType.multipleChoice;
+      case '3':
+        return QuestionType.trueFalse;
+      case '4':
+        return QuestionType.fillBlank;
+      case '5':
+        return QuestionType.shortAnswer;
+    }
+    return QuestionType.fromString(raw);
+  }
+
+  /// Returns true when [map] is a wrapper/container (Deck, Chapter, API response,
+  /// or Category Dictionary) rather than an individual Question item.
+  static bool _isContainerMap(Map<String, dynamic> map) {
+    final normMap = <String, dynamic>{};
+    for (final e in map.entries) {
+      normMap[_normalizeJsonKey(e.key)] = e.value;
+    }
+
+    // If it explicitly has a primary stem field (`stem`, `question`, `题目`, `题干`...)
+    // AND no nested `questions`/`chapters` list, it is a single Question!
+    final hasPrimaryStem = normMap.entries.any(
+      (e) =>
+          _primaryStemAliases.contains(e.key) &&
+          e.value is String &&
+          (e.value as String).trim().isNotEmpty,
+    );
+
+    // Check if it owns a known child collection key (`questions`, `chapters`, `data`, `list`, `题库`...)
+    for (final e in map.entries) {
+      final normK = _normalizeJsonKey(e.key);
+      if ((_containerChildKeys.contains(normK) ||
+              _containerChildKeys.contains(e.key.trim())) &&
+          (e.value is List || e.value is Map)) {
+        // Beware: a question object can have `"items"` as options!
+        // Don't treat `"items"` as a deck container if `hasPrimaryStem` is true!
+        if (hasPrimaryStem &&
+            (normK == 'items' || normK == 'results' || normK == 'data')) {
+          continue;
+        }
+        return true;
+      }
+    }
+
+    if (hasPrimaryStem) return false;
+
+    // Check if all/most values are Lists or Maps (e.g. `{"第一章": [...], "第二章": [...]}` or `{"单选题": [...]}`)
+    final collectionValues = map.values
+        .where((v) => v is List || v is Map)
+        .length;
+    if (collectionValues >= 1 &&
+        !normMap.keys.any(_answerTextAliases.contains) &&
+        !normMap.keys.any(_correctAnswerAliases.contains)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  static String? _extractContainerChapterName(Map<String, dynamic> map) {
+    // Only extract chapter title from a chapter-level container (not root deck title)
+    if (map.keys.any((k) => _normalizeJsonKey(k) == 'chapters' || k == '章节')) {
+      return null;
+    }
+    return _lookupMapString(map, const [
+      'chapter',
+      'chaptername',
+      'chaptertitle',
+      'section',
+      'sectionname',
+      '章节',
+      '章节名称',
+      '章',
+    ]);
+  }
+
+  static dynamic _lookupMapValue(
+    Map<String, dynamic> rawMap,
+    Iterable<String> normalizedAliases,
+  ) {
+    // Build normalized index once per lookup
+    final byNorm = <String, dynamic>{};
+    for (final entry in rawMap.entries) {
+      final nk = _normalizeJsonKey(entry.key);
+      byNorm.putIfAbsent(nk, () => entry.value);
+      // Also allow exact raw key match for Chinese keys
+      byNorm.putIfAbsent(entry.key.trim().toLowerCase(), () => entry.value);
+    }
+    for (final alias in normalizedAliases) {
+      final na = _normalizeJsonKey(alias);
+      if (byNorm.containsKey(na) && byNorm[na] != null) {
+        return byNorm[na];
+      }
+    }
+    return null;
+  }
+
+  static String? _lookupMapString(
+    Map<String, dynamic> rawMap,
+    Iterable<String> aliases,
+  ) {
+    final v = _lookupMapValue(rawMap, aliases);
+    if (v == null || v is List || v is Map) return null;
+    final s = v.toString().trim();
+    return s.isEmpty ? null : s;
+  }
+
   static Question? _questionFromFlexibleJson(
     Map<String, dynamic> json, {
     required int index,
     required String defaultDeckId,
+    String? inheritedChapter,
+    QuestionType? inheritedType,
   }) {
-    final stem = (json['stem'] ??
-            json['question'] ??
-            json['title'] ??
-            json['prompt'] ??
-            json['content'] ??
-            '')
-        .toString()
-        .trim();
+    // 1. Resolve Stem (Primary aliases -> Secondary aliases -> Smart heuristic fallback)
+    var stem =
+        _lookupMapString(json, _primaryStemAliases) ??
+        _lookupMapString(json, _secondaryStemAliases) ??
+        '';
+
+    // Smart Heuristic Fallback: if user's JSON has completely custom keys
+    // (e.g. `{"col1": "制药过程事故有哪些特点？", "col2": "诱因多、发展快、影响广"}`),
+    // pick the first non-metadata string value as stem and second as fallback answer!
+    String? heuristicFallbackAnswer;
+    if (stem.isEmpty) {
+      final candidateStrings = <MapEntry<String, String>>[];
+      for (final e in json.entries) {
+        final nk = _normalizeJsonKey(e.key);
+        if (_isMetadataOnlyKey(nk) ||
+            _chapterAliases.map(_normalizeJsonKey).contains(nk) ||
+            _typeAliases.map(_normalizeJsonKey).contains(nk) ||
+            _explanationAliases.map(_normalizeJsonKey).contains(nk)) {
+          continue;
+        }
+        if (e.value is String) {
+          final sv = (e.value as String).trim();
+          if (sv.isNotEmpty) {
+            candidateStrings.add(MapEntry(nk, sv));
+          }
+        }
+      }
+      if (candidateStrings.isNotEmpty) {
+        stem = candidateStrings.first.value;
+        if (candidateStrings.length >= 2) {
+          heuristicFallbackAnswer = candidateStrings[1].value;
+        }
+      }
+    }
+
     if (stem.isEmpty) return null;
 
+    // 2. Chapter & QuestionType
     final chapter =
-        _nonEmptyStr(json['chapter'] ?? json['section']) ?? '默认章节';
-    final rawTypeStr = _nonEmptyStr(
-      json['type'] ?? json['questionType'] ?? json['qtype'] ?? json['kind'],
-    );
+        _lookupMapString(json, _chapterAliases) ??
+        inheritedChapter ??
+        '默认章节';
+    final rawTypeStr = _lookupMapString(json, _typeAliases);
     final explicitType =
-        rawTypeStr != null ? QuestionType.fromString(rawTypeStr) : null;
+        _extractExplicitTypeFromRaw(rawTypeStr) ?? inheritedType;
 
-    // Parse options from List<Map>, List<String>, Map<String, dynamic>, or optionA..F keys
+    // 3. Parse Options from List<Map>, List<String>, Map, combined String, or optionA..H / 选项A..H
     final options = <QuestionOption>[];
-    final rawOptions = json['options'] ?? json['choices'];
+    final inlineCorrectFromOptions = <String>[];
+
+    dynamic rawOptions = _lookupMapValue(json, _optionsListAliases);
+    // Also support `"answers"` when it is a List of 2+ option objects/strings AND there's another answer indicator or `isCorrect` flag
+    if (rawOptions == null && json['answers'] is List) {
+      final ansList = json['answers'] as List;
+      final hasBoolFlag = ansList.any(
+        (e) =>
+            e is Map &&
+            (e.containsKey('isCorrect') ||
+                e.containsKey('correct') ||
+                e.containsKey('is_correct') ||
+                e.containsKey('right')),
+      );
+      final hasSeparateCorrect =
+          _lookupMapValue(json, _correctAnswerAliases) != null;
+      if (hasBoolFlag || (hasSeparateCorrect && ansList.length >= 2)) {
+        rawOptions = ansList;
+      }
+    }
+
+    const stdLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+
     if (rawOptions is List) {
-      const labels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
       for (var i = 0; i < rawOptions.length; i++) {
         final opt = rawOptions[i];
+        final fallbackLabel = i < stdLabels.length ? stdLabels[i] : '${i + 1}';
         if (opt is Map) {
-          final m = Map<String, dynamic>.from(opt);
-          final label = _nonEmptyStr(m['label'] ?? m['key'] ?? m['id']) ??
-              (i < labels.length ? labels[i] : '${i + 1}');
-          final text =
-              (m['text'] ?? m['content'] ?? m['value'] ?? '').toString().trim();
-          if (text.isNotEmpty) {
+          final m = Map<String, dynamic>.from(
+            opt.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          String? label = _lookupMapString(m, const [
+            'label',
+            'key',
+            'id',
+            'code',
+            'letter',
+            'option',
+            '选项',
+            '标识',
+          ]);
+          String? text = _lookupMapString(m, const [
+            'text',
+            'content',
+            'value',
+            'title',
+            'name',
+            'body',
+            'desc',
+            '内容',
+            '文本',
+            '选项内容',
+          ]);
+
+          // Single-entry option map e.g. `{"A": "差示扫描量热仪"}`
+          if ((text == null || text.isEmpty) && m.length == 1) {
+            final onlyEntry = m.entries.first;
+            if (RegExp(r'^[A-Ha-h1-8]$').hasMatch(onlyEntry.key.trim())) {
+              label = onlyEntry.key.trim().toUpperCase();
+              text = (onlyEntry.value ?? '').toString().trim();
+            }
+          }
+          // Avoid using `option` as both label and text if `m` was `{"option": "选项内容", "isCorrect": true}`
+          if (label != null &&
+              label.length > 2 &&
+              (text == null || text.isEmpty)) {
+            text = label;
+            label = fallbackLabel;
+          }
+
+          final resolvedLabel = (label == null || label.isEmpty)
+              ? fallbackLabel
+              : label.toUpperCase();
+          if (text != null && text.isNotEmpty) {
             options.add(
-              QuestionOption(label: label.toUpperCase(), text: text),
+              QuestionOption(
+                label: resolvedLabel,
+                text: _stripLeadingOptionLabel(text, resolvedLabel),
+              ),
             );
+            final isRight =
+                m['isCorrect'] ??
+                m['is_correct'] ??
+                m['correct'] ??
+                m['right'] ??
+                m['isRight'] ??
+                m['is_right'] ??
+                m['是否正确答案'];
+            if (isRight == true ||
+                isRight == 1 ||
+                isRight == 'true' ||
+                isRight == '1') {
+              inlineCorrectFromOptions.add(resolvedLabel);
+            }
           }
         } else if (opt != null) {
           final rawOptText = opt.toString().trim();
@@ -677,79 +2647,186 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
               ),
             );
           } else {
-            final fallbackLabel = i < labels.length ? labels[i] : '${i + 1}';
             options.add(QuestionOption(label: fallbackLabel, text: rawOptText));
           }
         }
       }
     } else if (rawOptions is Map) {
       for (final entry in rawOptions.entries) {
-        final label = entry.key.toString().trim().toUpperCase();
+        final rawK = entry.key.toString().trim();
+        final label = rawK.replaceAll(RegExp(r'^(?:option|opt|选项)_?', caseSensitive: false), '').toUpperCase();
         final text = (entry.value ?? '').toString().trim();
         if (label.isNotEmpty && text.isNotEmpty) {
           options.add(QuestionOption(label: label, text: text));
         }
       }
-    } else {
-      for (final label in ['A', 'B', 'C', 'D', 'E', 'F']) {
-        final val = json['option$label'] ??
-            json['option_${label.toLowerCase()}'] ??
-            json[label];
-        final text = (val ?? '').toString().trim();
-        if (text.isNotEmpty) {
-          options.add(QuestionOption(label: label, text: text));
+    } else if (rawOptions is String && rawOptions.trim().isNotEmpty) {
+      options.addAll(_parseCombinedOptionsText(rawOptions));
+    }
+
+    // Individual option columns on the question object: `optionA`, `选项A`, `A`, `A选项`, `choice1`...
+    if (options.isEmpty) {
+      for (var i = 0; i < stdLabels.length; i++) {
+        final label = stdLabels[i];
+        // Note: only match bare `a` if `stem` wasn't `q` (since `{q: ..., a: ...}` uses `a` for Answer!)
+        final hasBareQ = json.keys.any((k) => _normalizeJsonKey(k) == 'q');
+        final hasOtherOpt = json.keys.any((k) {
+          final nk = _normalizeJsonKey(k);
+          return nk == 'b' || nk == 'optionb' || nk == '选项b';
+        });
+        final aliases = <String>[
+          'option$label',
+          'opt$label',
+          'choice$label',
+          '选项$label',
+          '$label选项',
+          'option${i + 1}',
+          'opt${i + 1}',
+          'choice${i + 1}',
+          '选项${i + 1}',
+          if (!hasBareQ || hasOtherOpt) label,
+        ];
+        final text = _lookupMapString(json, aliases);
+        if (text != null && text.isNotEmpty) {
+          options.add(
+            QuestionOption(
+              label: label,
+              text: _stripLeadingOptionLabel(text, label),
+            ),
+          );
         }
       }
     }
 
-    // Parse correct labels / raw answer
-    final rawCorrect =
-        json['correctOptionLabels'] ??
-        json['correct'] ??
-        json['correctAnswer'] ??
-        json['rightAnswer'];
-    var rawAnswerText =
-        (json['answerText'] ?? json['answer'] ?? json['referenceAnswer'] ?? '')
-            .toString()
-            .trim();
+    // 4. Parse Correct Option Labels / Answer Index / Raw Answer Text
+    final rawCorrect = _lookupMapValue(json, _correctAnswerAliases);
+    final rawAnsVal = _lookupMapValue(json, _answerTextAliases);
 
-    final parsedCorrectLabels = <String>[];
-    if (rawCorrect is List) {
-      for (final item in rawCorrect) {
-        final s = item.toString().trim();
-        if (s.isNotEmpty) {
-          parsedCorrectLabels.addAll(_extractOptionLettersOrTokens(s, options));
+    var rawAnswerText = '';
+    if (rawAnsVal is List) {
+      rawAnswerText = rawAnsVal
+          .map((e) => (e ?? '').toString().trim())
+          .where((s) => s.isNotEmpty)
+          .join('\n');
+    } else if (rawAnsVal is bool) {
+      rawAnswerText = rawAnsVal ? '正确' : '错误';
+    } else if (rawAnsVal != null && rawAnsVal is! Map) {
+      rawAnswerText = rawAnsVal.toString().trim();
+    }
+    if (rawAnswerText.isEmpty && heuristicFallbackAnswer != null) {
+      rawAnswerText = heuristicFallbackAnswer;
+    }
+
+    final parsedCorrectLabels = <String>[...inlineCorrectFromOptions];
+
+    // Check explicit 0-based index keys (`answerIndex`, `correctIndex`, `rightIndex`)
+    final rawZeroBasedIdx = _lookupMapValue(json, const [
+      'answerindex',
+      'correctindex',
+      'rightindex',
+      'correctoptionindex',
+    ]);
+    if (rawZeroBasedIdx != null && options.isNotEmpty) {
+      final indices = rawZeroBasedIdx is List
+          ? rawZeroBasedIdx
+          : [rawZeroBasedIdx];
+      for (final idxVal in indices) {
+        final idx = idxVal is int ? idxVal : int.tryParse('$idxVal');
+        if (idx != null && idx >= 0 && idx < options.length) {
+          parsedCorrectLabels.add(options[idx].label);
         }
       }
-    } else if (rawCorrect != null && rawCorrect.toString().trim().isNotEmpty) {
-      final s = rawCorrect.toString().trim();
+    }
+
+    void collectCorrectFromDynamic(dynamic val) {
+      if (val == null) return;
+      if (val is bool) {
+        if (rawAnswerText.isEmpty) {
+          rawAnswerText = val ? '正确' : '错误';
+        }
+        return;
+      }
+      if (val is int && options.isNotEmpty) {
+        if (val >= 0 && val < options.length) {
+          // If 0, unambiguously 0-based (`0 -> A`)
+          if (val == 0) {
+            parsedCorrectLabels.add(options[0].label);
+            return;
+          }
+        }
+      }
+      if (val is List) {
+        for (final item in val) {
+          collectCorrectFromDynamic(item);
+        }
+        return;
+      }
+      final s = val.toString().trim();
+      if (s.isEmpty) return;
       parsedCorrectLabels.addAll(_extractOptionLettersOrTokens(s, options));
       if (rawAnswerText.isEmpty) {
         rawAnswerText = s;
       }
     }
 
-    // Parse answerPoints / points
-    final rawPoints =
-        json['answerPoints'] ?? json['points'] ?? json['keyPoints'];
-    var answerPoints = <AnswerPoint>[];
+    collectCorrectFromDynamic(rawCorrect);
+
+    // 5. Parse Structured AnswerPoints (`answerPoints` / `points` / `要点` / `分点`)
+    final rawPoints = _lookupMapValue(json, _answerPointsAliases);
+    final answerPoints = <AnswerPoint>[];
     if (rawPoints is List) {
       for (var i = 0; i < rawPoints.length; i++) {
         final p = rawPoints[i];
         if (p is Map) {
-          final m = Map<String, dynamic>.from(p);
-          final pTitle = (m['title'] ?? m['heading'] ?? m['point'] ?? m['name'] ?? '')
-              .toString()
-              .trim();
+          final m = Map<String, dynamic>.from(
+            p.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          final pTitle =
+              _lookupMapString(m, const [
+                'title',
+                'heading',
+                'point',
+                'name',
+                'key',
+                'label',
+                '标题',
+                '要点',
+                '小标题',
+                '名称',
+              ]) ??
+              '';
           final pDetail =
-              (m['detail'] ?? m['content'] ?? m['text'] ?? m['description'] ?? '')
-                  .toString()
-                  .trim();
+              _lookupMapString(m, const [
+                'detail',
+                'content',
+                'text',
+                'description',
+                'body',
+                'value',
+                'explanation',
+                '内容',
+                '详情',
+                '阐述',
+                '说明',
+              ]) ??
+              '';
           if (pTitle.isNotEmpty && pDetail.isNotEmpty) {
             answerPoints.add(AnswerPoint(title: pTitle, detail: pDetail));
           } else if (pDetail.isNotEmpty) {
             answerPoints.add(
               AnswerPoint(title: '要点 ${i + 1}', detail: pDetail),
+            );
+          } else if (pTitle.isNotEmpty && m.length == 1) {
+            answerPoints.add(
+              AnswerPoint(title: '要点 ${i + 1}', detail: pTitle),
+            );
+          } else if (m.length == 1) {
+            final only = m.entries.first;
+            answerPoints.add(
+              AnswerPoint(
+                title: only.key.trim(),
+                detail: (only.value ?? '').toString().trim(),
+              ),
             );
           }
         } else if (p != null) {
@@ -763,12 +2840,18 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
           }
         }
       }
+    } else if (rawPoints is Map) {
+      for (final e in rawPoints.entries) {
+        final t = e.key.toString().trim();
+        final d = (e.value ?? '').toString().trim();
+        if (t.isNotEmpty && d.isNotEmpty) {
+          answerPoints.add(AnswerPoint(title: t, detail: d));
+        }
+      }
     }
 
-    final explanation =
-        (json['explanation'] ?? json['analysis'] ?? json['hint'] ?? '')
-            .toString()
-            .trim();
+    // 6. Explanation (`explanation` / `analysis` / `解析` / `详解`)
+    final explanation = _lookupMapString(json, _explanationAliases) ?? '';
 
     final baseNormalized = _buildNormalizedQuestion(
       id: _nonEmptyStr(json['id']) ?? '${defaultDeckId}_q_$index',
@@ -789,9 +2872,13 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     // Preserve study metadata when round-tripping full StudyDeck JSON backups
     final rawLastOpts = (json['lastUserOptions'] as List?) ?? const [];
     return baseNormalized.copyWith(
-      userNote: (json['userNote'] ?? json['note'] ?? '').toString(),
-      sourceUrl: (json['sourceUrl'] ?? json['url'] ?? '').toString(),
-      isFavorite: json['isFavorite'] == true,
+      userNote:
+          _lookupMapString(json, const ['usernote', 'note', '笔记', '个人笔记']) ??
+          '',
+      sourceUrl:
+          _lookupMapString(json, const ['sourceurl', 'url', 'link', '来源链接']) ??
+          '',
+      isFavorite: json['isFavorite'] == true || json['favorite'] == true,
       mastery: json['mastery'] != null
           ? MasteryStatus.fromString(json['mastery'].toString())
           : MasteryStatus.unseen,
@@ -982,7 +3069,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     if (map.containsKey('stem') ||
         (map.containsKey('answer') && firstRow.length >= 2)) {
       if (!map.containsKey('stem')) {
-        // Pick first unmapped column as stem
         for (var i = 0; i < firstRow.length; i++) {
           if (!map.values.contains(i)) {
             map['stem'] = i;
@@ -1102,7 +3188,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       );
     }
 
-    // 8 or 9+ column standard layout: [章节, 题型, 题干, A, B, C, D, 答案, (解析)]
     if (cells.length >= 8) {
       final stem = cells[2];
       if (stem.isEmpty) return null;
@@ -1134,7 +3219,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       );
     }
 
-    // Fallback: [题干, ...中间选项..., 答案]
     final stem = cells.first;
     if (stem.isEmpty) return null;
     final answer = cells.last;
@@ -1169,13 +3253,36 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
   }
 
   static List<QuestionOption> _parseCombinedOptionsText(String raw) {
+    // Support inline multi-options like `A. xx  B. yy  C. zz` or `A: xx; B: yy`
+    final inlineSplitter = RegExp(
+      r'(?:^|[\n|;；]|\s{2,})[\(\（]?([A-Ha-h])[\)\）\.\、:：]\s*',
+    );
+    final matches = inlineSplitter.allMatches(raw).toList();
+    if (matches.length >= 2) {
+      final opts = <QuestionOption>[];
+      for (var i = 0; i < matches.length; i++) {
+        final label = matches[i].group(1)!.toUpperCase();
+        final start = matches[i].end;
+        final end =
+            (i + 1 < matches.length) ? matches[i + 1].start : raw.length;
+        final txt = raw
+            .substring(start, end)
+            .replaceAll(RegExp(r'[;；|]\s*$'), '')
+            .trim();
+        if (txt.isNotEmpty) {
+          opts.add(QuestionOption(label: label, text: txt));
+        }
+      }
+      if (opts.length >= 2) return opts;
+    }
+
     final lines = raw
-        .split(RegExp(r'[\n|]'))
+        .split(RegExp(r'[\n|;；]'))
         .map((l) => l.trim())
         .where((l) => l.isNotEmpty)
         .toList();
     final result = <QuestionOption>[];
-    const labels = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const labels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
     for (var i = 0; i < lines.length; i++) {
       final parsed = _tryParseOptionLine(lines[i]);
       if (parsed.isNotEmpty) {
@@ -1188,7 +3295,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
   }
 
   // ---------------------------------------------------------------------------
-  // 3. TXT / Markdown Smart Rule Parser
+  // 3. TXT / Word / Markdown Smart Rule Parser
   // ---------------------------------------------------------------------------
 
   static final RegExp _chapterPattern = RegExp(
@@ -1201,7 +3308,9 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     r'^>\s*(分类|简介|副标题|说明)\s*[：:]\s*(.+)$',
   );
 
-  static final RegExp _horizontalRulePattern = RegExp(r'^(?:\-{3,}|\*{3,}|_{3,})$');
+  static final RegExp _horizontalRulePattern = RegExp(
+    r'^(?:\-{3,}|\*{3,}|_{3,})$',
+  );
 
   static final RegExp _answerHeaderPattern = RegExp(
     r'^(?:\*{0,2})(?:【(?:参考|标准|正确)?答案】|\[(?:参考|标准|正确)?答案\]|(?:参考|标准|正确)?答案|答|Answer)(?:\*{0,2})\s*[：:]?\s*(.*)$',
@@ -1229,6 +3338,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 
     var currentChapter = '默认章节';
     var h1WasProvisionalChapter = false;
+    QuestionType? sectionDefaultType;
 
     final drafts = <_DraftQuestion>[];
     _DraftQuestion? current;
@@ -1286,6 +3396,19 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         continue;
       }
 
+      // 1b. Word exam paper major section heading (`一、单选题`, `二、多选题（每题2分）`, `三、简答题`)
+      final sectionTypeMatch = RegExp(
+        '^(?:#{1,4}\\s*)?[一二三四五六七八九十]+[、\\.\\s]\\s*($_typeKeywordGroup|选择题)(?:[（\\(].*[\\)）])?\\s*\$',
+      ).firstMatch(trimmed);
+      if (sectionTypeMatch != null) {
+        flushCurrent();
+        sectionDefaultType = QuestionType.fromString(
+          sectionTypeMatch.group(1)!,
+        );
+        prevLineWasBlank = true;
+        continue;
+      }
+
       // 2. Explicit Chapter Line (`第1章 xxx`, `## 第二章 xxx`)
       final chapterMatch = _chapterPattern.firstMatch(trimmed);
       if (chapterMatch != null) {
@@ -1307,6 +3430,12 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
                 headingBody.startsWith(RegExp(r'^(?:Q\d*[:：\.]|问[题]?[：:])')));
         if (!hasQuestionCues) {
           flushCurrent();
+          final headingAsType = _tryParseStrictQuestionTypeKey(headingBody);
+          if (headingAsType != null) {
+            sectionDefaultType = headingAsType;
+            prevLineWasBlank = true;
+            continue;
+          }
           if (hashes == '#' &&
               suggestedTitle == null &&
               drafts.isEmpty &&
@@ -1316,7 +3445,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
             h1WasProvisionalChapter = true;
           } else {
             if (h1WasProvisionalChapter && drafts.isEmpty) {
-              // H1 was deck title, H2/H3 is the actual first chapter
               h1WasProvisionalChapter = false;
             }
             currentChapter = headingBody;
@@ -1377,12 +3505,11 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         if (shouldStartNew) {
           flushCurrent();
           if (h1WasProvisionalChapter && suggestedTitle != null) {
-            // Keep H1 as chapter too if no H2 chapter appeared
             h1WasProvisionalChapter = false;
           }
           final draft = _DraftQuestion(
             chapter: currentChapter,
-            explicitType: qStart.explicitType,
+            explicitType: qStart.explicitType ?? sectionDefaultType,
           );
           final cleanedStem = _extractInlineParenAnswer(qStart.stem, draft);
           if (cleanedStem.isNotEmpty) {
@@ -1402,7 +3529,10 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
               section == _ParseSection.explanation) &&
           _looksLikeStandaloneUnnumberedQuestion(lines, i)) {
         flushCurrent();
-        final draft = _DraftQuestion(chapter: currentChapter);
+        final draft = _DraftQuestion(
+          chapter: currentChapter,
+          explicitType: sectionDefaultType,
+        );
         final cleanedStem = _extractInlineParenAnswer(trimmed, draft);
         draft.stemLines.add(cleanedStem);
         current = draft;
@@ -1413,7 +3543,10 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 
       // 8. Append line to active section (or start first unnumbered question)
       if (current == null) {
-        final draft = _DraftQuestion(chapter: currentChapter);
+        final draft = _DraftQuestion(
+          chapter: currentChapter,
+          explicitType: sectionDefaultType,
+        );
         final cleanedStem = _extractInlineParenAnswer(trimmed, draft);
         draft.stemLines.add(cleanedStem);
         current = draft;
@@ -1483,7 +3616,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
   }
 
   static bool _isFalsePositiveAnswerA(String line, _DraftQuestion current) {
-    // Prevent "A: 选项内容" from matching Answer header when no options exist yet
     if (RegExp(r'^A\s*[：:]', caseSensitive: false).hasMatch(line) &&
         !RegExp(r'^Answer\s*[：:]', caseSensitive: false).hasMatch(line)) {
       if (current.options.isEmpty) return true;
@@ -1492,13 +3624,13 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
   }
 
   static ({QuestionType? explicitType, String stem, bool hasExplicitMarker})?
-      _tryParseQuestionStart(String rawLine) {
+  _tryParseQuestionStart(String rawLine) {
     var line = rawLine.trim();
     if (line.startsWith('### ') || line.startsWith('#### ')) {
       line = line.replaceFirst(RegExp(r'^#{3,4}\s+'), '').trim();
     }
 
-    // Pattern 1: Leading type badge, optional number: `【单选题】1. xxx` or `[思考题] xxx` or `（多选题）2、xxx`
+    // Pattern 1: Leading type badge: `【单选题】1. xxx` or `[思考题] xxx`
     final p1 = RegExp(
       '^[\\(\\[【（]\\s*($_typeKeywordGroup)\\s*[\\)\\]】）]\\s*(?:\\d+[\\.\\、\\)\\s]\\s*)?(.+)\$',
     ).firstMatch(line);
@@ -1510,7 +3642,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       );
     }
 
-    // Pattern 2: Number + type badge: `1. [思考题] xxx`, `18、【单选题】xxx`, `(1) （判断题）xxx`
+    // Pattern 2: Number + type badge: `1. [思考题] xxx`, `18、【单选题】xxx`
     final p2 = RegExp(
       '^(?:\\(?\\d+\\)?[\\.\\、\\)\\s]|Q\\d*[:：\\.\\s])\\s*[\\(\\[【（]\\s*($_typeKeywordGroup)\\s*[\\)\\]】）]\\s*(.+)\$',
       caseSensitive: false,
@@ -1541,10 +3673,12 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return (explicitType: null, stem: inner, hasExplicitMarker: true);
     }
 
-    // Pattern 4: Numbered line `1. xxx`, `18、xxx`, `2) xxx`
-    final p4 = RegExp(r'^(\d+)[\.\、\)]\s*(.+)$').firstMatch(line);
+    // Pattern 4: Numbered line `1. xxx`, `18、xxx`, `2) xxx`, `（1）xxx`
+    final p4 = RegExp(
+      r'^(?:(\d+)[\.\、\)]|[\(\（](\d+)[\)\）])\s*(.+)$',
+    ).firstMatch(line);
     if (p4 != null) {
-      var body = p4.group(2)!.trim();
+      var body = p4.group(3)!.trim();
       QuestionType? trailingType;
       final suffixType = RegExp(
         '^(.*?)[\\(\\[【（]\\s*($_typeKeywordGroup)\\s*[\\)\\]】）]\\s*\$',
@@ -1563,13 +3697,11 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     return null;
   }
 
-  /// Determines whether a numbered line encountered inside an existing question
-  /// starts a new question or is merely a numbered sub-point inside an answer.
   static bool _shouldBreakIntoNewQuestion({
     required List<String> lines,
     required int lineIndex,
     required ({QuestionType? explicitType, String stem, bool hasExplicitMarker})
-        candidate,
+    candidate,
     required _ParseSection currentSection,
     required bool prevLineWasBlank,
   }) {
@@ -1577,8 +3709,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return true;
     }
 
-    // Look ahead until the next chapter, blank-separated numbered line, or EOF
-    // to see if this candidate owns options (`A.`) or its own `答案：` block!
     var sawOption = false;
     var sawAnswerMarker = false;
     var lookaheadBlank = false;
@@ -1607,8 +3737,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         if (nextQ.hasExplicitMarker || lookaheadBlank) {
           break;
         }
-        // Another consecutive numbered line (`2. ...`) came immediately with no
-        // options and no `答案：` in between -> they are sibling list items!
         if (currentSection == _ParseSection.answer ||
             currentSection == _ParseSection.explanation) {
           break;
@@ -1621,10 +3749,15 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return true;
     }
 
+    // Inline parenthesized answer on the numbered line itself e.g. `2. 下列正确的一项是（ B ）`
+    if (RegExp(
+      r'[\(\（]\s*(?:[A-Fa-f]{1,6}|对|错|正确|错误|√|×)\s*[\)\）]',
+    ).hasMatch(candidate.stem)) {
+      return true;
+    }
+
     if (currentSection == _ParseSection.answer ||
         currentSection == _ParseSection.explanation) {
-      // Inside an answer/explanation block with no own `答案：` or `A.` options:
-      // only break if separated by a blank line AND phrased like a question.
       if (prevLineWasBlank &&
           (candidate.stem.endsWith('？') ||
               candidate.stem.endsWith('?') ||
@@ -1634,7 +3767,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return false;
     }
 
-    // While in options section, a numbered line `2. ...` starts the next question
     if (currentSection == _ParseSection.options) {
       return true;
     }
@@ -1652,7 +3784,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         _explanationHeaderPattern.hasMatch(line)) {
       return false;
     }
-    // Check if within the next 8 lines (before a blank line) there are options or an answer header
     for (var j = index + 1; j < lines.length && j <= index + 8; j++) {
       final t = lines[j].trim();
       if (t.isEmpty) break;
@@ -1680,16 +3811,22 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     ).firstMatch(line);
     if (firstMatch == null) return const [];
 
-    // Do not confuse "A: Answer text" if label isn't standard option style and line starts with Answer:
     if (RegExp(r'^Answer\s*[：:]', caseSensitive: false).hasMatch(line)) {
       return const [];
     }
 
-    // Support multiple options on a single line: `A. 8小时   B. 72小时   C. 168小时   D. 720小时`
     final multiSplitter = RegExp(
+      r'(?:^|\s{1,}|\t+)[\(\（]?([A-Fa-f])[\)\）\.\、:：]\s*',
+    );
+    // Only split single-line multi-options when separated by >=2 spaces/tabs OR starts at B/C/D after whitespace
+    final spacedSplitter = RegExp(
       r'(?:^|\s{2,}|\t+)[\(\（]?([A-Fa-f])[\)\）\.\、:：]\s*',
     );
-    final matches = multiSplitter.allMatches(line).toList();
+    var matches = spacedSplitter.allMatches(line).toList();
+    if (matches.length < 2 &&
+        RegExp(r'\s[B-Db-d][\.\、\)\）]').hasMatch(line)) {
+      matches = multiSplitter.allMatches(line).toList();
+    }
     if (matches.length >= 2) {
       final opts = <QuestionOption>[];
       for (var i = 0; i < matches.length; i++) {
@@ -1713,7 +3850,10 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     ];
   }
 
-  static String _extractInlineParenAnswer(String stemLine, _DraftQuestion draft) {
+  static String _extractInlineParenAnswer(
+    String stemLine,
+    _DraftQuestion draft,
+  ) {
     final parenMatch = RegExp(
       r'[\(\（]\s*([A-Fa-f]{1,6}|对|错|正确|错误|√|×)\s*[\)\）]',
     ).firstMatch(stemLine);
@@ -1830,27 +3970,36 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
           ? _dedupeUpperLabels(explicitCorrectLabels)
           : _extractOptionLettersOrTokens(cleanAnswerRaw, normalizedOptions);
 
-      // Upgrade singleChoice -> multipleChoice if explicitType wasn't forced or even if multiple correct options exist
-      if (explicitType == null && correctLabels.length > 1) {
+      // Upgrade singleChoice -> multipleChoice if multiple correct options exist
+      if (resolvedType == QuestionType.singleChoice &&
+          correctLabels.length > 1) {
         resolvedType = QuestionType.multipleChoice;
       }
 
-      final answerSummary = correctLabels.isNotEmpty
-          ? '正确答案：${correctLabels.join('、')}'
-          : rawAnswerText.trim();
+      // If marked objective (e.g. singleChoice) yet has zero options and long prose answer,
+      // gracefully treat as shortAnswer so user can still memorize & review the full answer!
+      if (normalizedOptions.isEmpty &&
+          correctLabels.isEmpty &&
+          cleanAnswerRaw.length > 8) {
+        resolvedType = QuestionType.shortAnswer;
+      } else {
+        final answerSummary = correctLabels.isNotEmpty
+            ? '正确答案：${correctLabels.join('、')}'
+            : rawAnswerText.trim();
 
-      return Question(
-        id: id,
-        deckId: deckId,
-        chapter: cleanChapter,
-        orderIndex: orderIndex,
-        type: resolvedType,
-        stem: stem,
-        options: normalizedOptions,
-        correctOptionLabels: correctLabels,
-        answerText: answerSummary,
-        explanation: explanation,
-      );
+        return Question(
+          id: id,
+          deckId: deckId,
+          chapter: cleanChapter,
+          orderIndex: orderIndex,
+          type: resolvedType,
+          stem: stem,
+          options: normalizedOptions,
+          correctOptionLabels: correctLabels,
+          answerText: answerSummary,
+          explanation: explanation,
+        );
+      }
     }
 
     // 3. Subjective Question: Extract Structured AnswerPoints!
@@ -1880,23 +4029,20 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     );
   }
 
-  /// Extracts structured [AnswerPoint] cards from formatted subjective answers:
-  /// - Supports `Question.parsePointsFromText` (multi-block headings & colon lines)
-  /// - Supports semicolon-separated points (`1. 诱因多：...；2. 发展快：...`)
-  /// - Supports bulleted/numbered colon points preceded by an intro line
-  /// - Supports numbered multi-point paragraphs without colons
   static List<AnswerPoint> extractAnswerPoints(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return const [];
 
-    // 1. Delegate first to shared Question.parsePointsFromText
     final direct = Question.parsePointsFromText(trimmed);
     if (direct.isNotEmpty) return direct;
 
-    // 2. Semicolon-separated inline points (common in CSV cells)
     if (trimmed.contains('；') || trimmed.contains(';')) {
       final semiParts = trimmed
-          .split(RegExp(r'[；;]\s*(?=\n|\d+[\.\、\)]|[①②③④⑤⑥⑦⑧⑨⑩]|\([0-9一二三四五六]+\)|[^\n；;]{2,16}[：:])'))
+          .split(
+            RegExp(
+              r'[；;]\s*(?=\n|\d+[\.\、\)]|[①②③④⑤⑥⑦⑧⑨⑩]|\([0-9一二三四五六]+\)|[^\n；;]{2,16}[：:])',
+            ),
+          )
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty)
           .toList();
@@ -1907,7 +4053,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       }
     }
 
-    // 3. Multi-line colon points where an introductory line (e.g. "主要包括以下三点：") exists
     final lines = trimmed
         .split('\n')
         .map((l) => l.trim())
@@ -1937,11 +4082,9 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
           continue;
         }
       }
-      // Allow a short intro line ending in `：` like `主要有以下几个方面：`
       if (line.endsWith('：') || line.endsWith(':')) {
         continue;
       }
-      // Append continuation line to previous point if indented/plain
       if (extractedColonPoints.isNotEmpty &&
           !RegExp(r'^(?:\d+[\.\、\)]|[①②③④⑤⑥]|[\-\*•])').hasMatch(line)) {
         final prev = extractedColonPoints.removeLast();
@@ -1957,7 +4100,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return extractedColonPoints;
     }
 
-    // 4. Numbered points without colons: `1. xxx\n2. yyy\n3. zzz`
     final numberedRegex = RegExp(
       r'^(?:(\d+)[\.\、\)]|\(([0-9一二三四五六七八九十]+)\)|([①②③④⑤⑥⑦⑧⑨⑩]))\s*(.+)$',
     );
@@ -2034,7 +4176,6 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         ? {'A', 'B', 'C', 'D', 'E', 'F'}
         : options.map((o) => o.label.toUpperCase()).toSet();
 
-    // Check compact/delimited letter sequences like "B", "ACD", "A, B, D", "A、C"
     final stripped = trimmed
         .replaceFirst(RegExp(r'^(?:正确答案|标准答案|参考答案|答案)\s*[：:]\s*'), '')
         .trim();
@@ -2053,15 +4194,24 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       }
     }
 
-    // Match exact option text if user wrote the full text of the correct option in CSV/JSON
+    // Match 1-based numeric string ("1".."6") when options exist with A..F labels
+    if (options.isNotEmpty && RegExp(r'^[1-8]$').hasMatch(stripped)) {
+      final oneBased = int.parse(stripped) - 1;
+      if (oneBased >= 0 && oneBased < options.length) {
+        return [options[oneBased].label.toUpperCase()];
+      }
+    }
+
+    // Match exact option text if user wrote the full text of the correct option
     for (final opt in options) {
       if (opt.text.trim() == stripped) {
         return [opt.label.toUpperCase()];
       }
     }
 
-    // Leading letter like "B（解析...）"
-    final leadMatch = RegExp(r'^([A-Fa-f])(?:[\s\(\（]|$)').firstMatch(stripped);
+    final leadMatch = RegExp(r'^([A-Fa-f])(?:[\s\(\（\.\、]|$)').firstMatch(
+      stripped,
+    );
     if (leadMatch != null) {
       final l = leadMatch.group(1)!.toUpperCase();
       if (validLabels.contains(l)) return [l];
@@ -2102,7 +4252,9 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 
   static String exportDeckToMarkdown(StudyDeck deck) {
     final buffer = StringBuffer();
-    buffer.writeln('# ${deck.title.trim().isEmpty ? '未命名题库' : deck.title.trim()}');
+    buffer.writeln(
+      '# ${deck.title.trim().isEmpty ? '未命名题库' : deck.title.trim()}',
+    );
     if (deck.category.trim().isNotEmpty) {
       buffer.writeln('> 分类：${deck.category.trim()}');
     }
@@ -2143,8 +4295,9 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         buffer.writeln('参考答案：');
         final points = q.effectiveAnswerPoints;
         if (points.isNotEmpty) {
-          final hasMultilineDetail =
-              points.any((p) => p.detail.contains('\n'));
+          final hasMultilineDetail = points.any(
+            (p) => p.detail.contains('\n'),
+          );
           if (hasMultilineDetail) {
             for (var pIdx = 0; pIdx < points.length; pIdx++) {
               final p = points[pIdx];

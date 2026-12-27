@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
+import 'package:fast_gbk/fast_gbk.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -180,6 +182,220 @@ Q: 为什么小试安全的工艺放大后可能发生热失控？
       expect(res.questions[1].type, QuestionType.multipleChoice);
       expect(res.questions[1].options.length, 4);
       expect(res.questions[1].correctOptionLabels, ['A', 'B', 'C', 'D']);
+    });
+
+    test('JSON 全兼容引擎：支持中文键名、嵌套章节、题型字典、API包装、Pandas列式、iOS弯引号、尾逗号与JSONL', () {
+      // 1. 中文字段 + 嵌套章节 + 字符串选项 + 尾随逗号 + 注释
+      const chineseNestedJson = '''
+{
+  // 课程题库导出
+  "title": "制药安全期末题库",
+  "章节": [
+    {
+      "章节名称": "第一章 绪论",
+      "题目列表": [
+        {
+          "题型": "单选题",
+          "题目": "间歇反应最突出的风险是？",
+          "选项": "A. 水电恒定\\nB. 频繁投料与热积累\\nC. 连续无切换\\nD. 水相稀释",
+          "答案": "B",
+          "解析": "间歇生产频繁切换",
+        },
+        {
+          "题型": "思考题",
+          "题干": "制药过程事故有哪些特点？",
+          "参考答案": "诱因多：多品种间歇生产易误投料\\n发展快：反应失控温压骤升\\n影响广：毒物扩散危及环境",
+        },
+      ],
+    }
+  ],
+}
+''';
+      final r1 = ImportService.parseQuestions(chineseNestedJson);
+      expect(r1.detectedFormat, ImportFormat.json);
+      expect(r1.suggestedTitle, '制药安全期末题库');
+      expect(r1.questions.length, 2);
+      expect(r1.questions[0].chapter, '第一章 绪论');
+      expect(r1.questions[0].type, QuestionType.singleChoice);
+      expect(r1.questions[0].options.length, 4);
+      expect(r1.questions[0].correctOptionLabels, ['B']);
+      expect(r1.questions[1].effectiveAnswerPoints.length, 3);
+
+      // 2. 按题型分组的字典 + 单键选项 {"A": "..."} + isCorrect 布尔标记
+      const groupedByTypeJson = '''
+{
+  "单选题": [
+    {
+      "q": "微量热筛查仪器是？",
+      "choices": [
+        {"text": "DSC", "isCorrect": true},
+        {"text": "旋光仪", "isCorrect": false}
+      ]
+    }
+  ],
+  "多选题": [
+    {
+      "problem": "本质安全原则包括？",
+      "options": [{"A": "最小化"}, {"B": "替代"}, {"C": "缓和"}],
+      "rightAnswer": ["A", "B", "C"]
+    }
+  ]
+}
+''';
+      final r2 = ImportService.parseQuestions(groupedByTypeJson);
+      expect(r2.questions.length, 2);
+      expect(r2.questions[0].type, QuestionType.singleChoice);
+      expect(r2.questions[0].correctOptionLabels, ['A']);
+      expect(r2.questions[1].type, QuestionType.multipleChoice);
+      expect(r2.questions[1].correctOptionLabels, ['A', 'B', 'C']);
+
+      // 3. Pandas df.to_json() 默认列式 orient='columns'
+      const pandasColumnsJson = '''
+{
+  "题目": {"0": "氮气无毒因此进釜前不用测氧。", "1": "什么是MTSR？"},
+  "答案": {"0": "错", "1": "冷却失效时目标反应绝热最高温度"}
+}
+''';
+      final r3 = ImportService.parseQuestions(pandasColumnsJson);
+      expect(r3.questions.length, 2);
+      expect(r3.questions[0].type, QuestionType.trueFalse);
+      expect(r3.questions[0].correctOptionLabels, ['B']);
+
+      // 4. iOS 智能弯引号 “ ” + API 包装 {code: 200, data: {records: [...]}}
+      const iosSmartQuotesApiJson =
+          '{“code”: 200, “data”: {“records”: [{“front”: “HAZOP引导词公式”, “back”: “引导词 + 工艺参数 = 偏差”}]}}';
+      final r4 = ImportService.parseQuestions(iosSmartQuotesApiJson);
+      expect(r4.detectedFormat, ImportFormat.json);
+      expect(r4.questions.length, 1);
+      expect(r4.questions.first.stem, 'HAZOP引导词公式');
+      expect(r4.questions.first.answerText, contains('偏差'));
+
+      // 5. JSONL + GBK 字节编码的 .json 文件
+      const gbkJsonStr =
+          '{"问题":"微反应器适合强放热工艺吗？","回答":"对"}\n'
+          '{"问题":"LOPA的作用是什么？","回答":"半定量风险评估与确定SIL等级"}';
+      final gbkBytes = Uint8List.fromList(gbk.encode(gbkJsonStr));
+      final decodedGbk = ImportService.extractTextFromBytes(
+        gbkBytes,
+        fileName: 'gbk_bank.json',
+      );
+      final r5 = ImportService.parseQuestions(
+        decodedGbk,
+        fileName: 'gbk_bank.json',
+      );
+      expect(r5.detectedFormat, ImportFormat.json);
+      expect(r5.questions.length, 2);
+      expect(r5.questions[0].type, QuestionType.trueFalse);
+      expect(r5.questions[0].correctOptionLabels, ['A']);
+    });
+
+    test('Word (.docx / .doc) 文档解析：支持标题样式、Word 自动编号与表格题库直接导入', () {
+      const stylesXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="a1">
+    <w:name w:val="heading 1"/>
+  </w:style>
+</w:styles>''';
+
+      const numberingXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="decimal"/>
+      <w:lvlText w:val="%1."/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:start w:val="1"/>
+      <w:numFmt w:val="upperLetter"/>
+      <w:lvlText w:val="%1."/>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="10"><w:abstractNumId w:val="0"/></w:num>
+  <w:num w:numId="20"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>''';
+
+      const documentXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="a1"/></w:pPr>
+      <w:r><w:t>第一章 制药安全绪论</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr>
+      <w:r><w:t>[单选题] 测定分解焓的常用热分析仪器是？</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="20"/></w:numPr></w:pPr>
+      <w:r><w:t>差示扫描量热仪（DSC）</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="20"/></w:numPr></w:pPr>
+      <w:r><w:t>旋光仪</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>答案：A</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>题型</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>题干</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>答案</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>思考题</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>制药过程事故可体现出哪些特点？</w:t></w:r></w:p></w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>诱因多：多品种间歇生产易误投料</w:t></w:r></w:p>
+          <w:p><w:r><w:t>发展快：反应失控导致温压骤升</w:t></w:r></w:p>
+          <w:p><w:r><w:t>影响广：毒物扩散危及人员和环境</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>''';
+
+      final archive = Archive()
+        ..addFile(ArchiveFile.string('word/styles.xml', stylesXml))
+        ..addFile(ArchiveFile.string('word/numbering.xml', numberingXml))
+        ..addFile(ArchiveFile.string('word/document.xml', documentXml));
+      final docxBytes = Uint8List.fromList(ZipEncoder().encode(archive));
+
+      final extracted = ImportService.extractDocumentFromBytes(
+        docxBytes,
+        fileName: '期末复习题库.docx',
+      );
+      expect(extracted.extension, 'docx');
+
+      final parsedDocx = ImportService.parseQuestions(
+        extracted.text,
+        fileName: '期末复习题库.docx',
+      );
+      expect(parsedDocx.questions.length, 2);
+      expect(parsedDocx.questions[0].chapter, '第一章 制药安全绪论');
+      expect(parsedDocx.questions[0].type, QuestionType.singleChoice);
+      expect(parsedDocx.questions[0].options.length, 2);
+      expect(parsedDocx.questions[0].correctOptionLabels, ['A']);
+      expect(parsedDocx.questions[1].type, QuestionType.thinking);
+      expect(parsedDocx.questions[1].effectiveAnswerPoints.length, 3);
+
+      // HTML 伪装的 .doc 试卷提取
+      final htmlDocBytes = Uint8List.fromList(
+        utf8.encode(
+          '<html><body><h1>第1章</h1><p>1. [判断题] 氮气窒息风险极高。</p><p>答案：对</p></body></html>',
+        ),
+      );
+      final extractedDoc = ImportService.extractDocumentFromBytes(
+        htmlDocBytes,
+        fileName: '网页导出试卷.doc',
+      );
+      final parsedDoc = ImportService.parseQuestions(extractedDoc.text);
+      expect(parsedDoc.questions.length, 1);
+      expect(parsedDoc.questions.first.type, QuestionType.trueFalse);
+      expect(parsedDoc.questions.first.correctOptionLabels, ['A']);
     });
   });
 

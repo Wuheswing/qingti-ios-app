@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -63,6 +65,7 @@ class _ImportScreenState extends State<ImportScreen> {
   bool _bankSaveToExisting = false;
   String? _bankTargetDeckId;
   bool _isPickingBankFile = false;
+  Timer? _autoParseDebounce;
 
   // --- Mode 2: Lecture / PDF Smart Question Generation ---
   final TextEditingController _lectureInputController = TextEditingController();
@@ -107,6 +110,7 @@ class _ImportScreenState extends State<ImportScreen> {
 
   @override
   void dispose() {
+    _autoParseDebounce?.cancel();
     _bankInputController.dispose();
     _bankNewTitleController.dispose();
     _bankNewCategoryController.dispose();
@@ -162,9 +166,23 @@ class _ImportScreenState extends State<ImportScreen> {
     setState(() => _isPickingBankFile = true);
     try {
       final picked = await FilePicker.pickFile(
-        dialogTitle: '选择题库文件（TXT / MD / CSV / JSON）',
-        type: FileType.custom,
-        allowedExtensions: const ['txt', 'md', 'markdown', 'csv', 'json'],
+        dialogTitle: '选择题库文件（JSON / Word / TXT / MD / CSV / PDF）',
+        type: kIsWeb ? FileType.custom : FileType.any,
+        allowedExtensions: kIsWeb
+            ? const [
+                'json',
+                'jsonl',
+                'docx',
+                'doc',
+                'rtf',
+                'txt',
+                'md',
+                'markdown',
+                'csv',
+                'tsv',
+                'pdf',
+              ]
+            : null,
       );
       if (picked == null) return;
 
@@ -178,7 +196,10 @@ class _ImportScreenState extends State<ImportScreen> {
         _bankInputController.text = extracted.text;
         _selectedImportFormat = ImportFormat.auto;
       });
-      _runBankParsePreview(fileNameHint: picked.name);
+      _runBankParsePreview(
+        fileNameHint: picked.name,
+        extraWarnings: extracted.warnings,
+      );
     } catch (e) {
       _showSnack('读取文件失败：$e', isError: true);
     } finally {
@@ -186,6 +207,37 @@ class _ImportScreenState extends State<ImportScreen> {
         setState(() => _isPickingBankFile = false);
       }
     }
+  }
+
+  Future<void> _pasteClipboardAndParse() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = (data?.text ?? '').trim();
+    if (text.isEmpty) {
+      _showSnack('剪贴板中暂无可粘贴文本', isError: true);
+      return;
+    }
+    setState(() {
+      _pickedBankFileName = null;
+      _selectedImportFormat = ImportFormat.auto;
+      _bankInputController.text = text;
+    });
+    _runBankParsePreview();
+  }
+
+  void _onBankTextChanged(String value) {
+    _autoParseDebounce?.cancel();
+    if (value.trim().isEmpty) {
+      setState(() {
+        _bankPreviewQuestions.clear();
+        _parseWarnings = const [];
+      });
+      return;
+    }
+    setState(() {});
+    _autoParseDebounce = Timer(const Duration(milliseconds: 280), () {
+      if (!mounted) return;
+      _runBankParsePreview(silentSnack: true);
+    });
   }
 
   void _fillSampleTemplate(ImportFormat templateType) {
@@ -209,10 +261,17 @@ class _ImportScreenState extends State<ImportScreen> {
     _runBankParsePreview();
   }
 
-  void _runBankParsePreview({String? fileNameHint}) {
+  void _runBankParsePreview({
+    String? fileNameHint,
+    bool silentSnack = false,
+    List<String> extraWarnings = const [],
+  }) {
+    _autoParseDebounce?.cancel();
     final raw = _bankInputController.text.trim();
     if (raw.isEmpty) {
-      _showSnack('请先选择本地题库文件或粘贴题目文本', isError: true);
+      if (!silentSnack) {
+        _showSnack('请先选择本地题库文件或粘贴题目文本', isError: true);
+      }
       return;
     }
     final result = ImportService.parseQuestions(
@@ -224,7 +283,7 @@ class _ImportScreenState extends State<ImportScreen> {
 
     setState(() {
       _detectedFormat = result.detectedFormat;
-      _parseWarnings = result.warnings;
+      _parseWarnings = [...extraWarnings, ...result.warnings];
       _bankPreviewQuestions = List<Question>.from(result.questions);
       _expandedBankQuestionIds
         ..clear()
@@ -239,6 +298,8 @@ class _ImportScreenState extends State<ImportScreen> {
         _bankNewCategoryController.text = result.suggestedCategory!.trim();
       }
     });
+
+    if (silentSnack) return;
 
     if (result.questions.isEmpty) {
       _showSnack(
@@ -322,9 +383,11 @@ class _ImportScreenState extends State<ImportScreen> {
     setState(() => _isPickingLectureFile = true);
     try {
       final picked = await FilePicker.pickFile(
-        dialogTitle: '选择复习讲义或笔记（PDF / MD / TXT）',
-        type: FileType.custom,
-        allowedExtensions: const ['pdf', 'md', 'markdown', 'txt'],
+        dialogTitle: '选择复习讲义或笔记（Word / PDF / MD / TXT）',
+        type: kIsWeb ? FileType.custom : FileType.any,
+        allowedExtensions: kIsWeb
+            ? const ['pdf', 'docx', 'doc', 'rtf', 'md', 'markdown', 'txt']
+            : null,
       );
       if (picked == null) return;
 
@@ -848,7 +911,7 @@ class _ImportScreenState extends State<ImportScreen> {
               const SizedBox(width: 8),
               const Expanded(
                 child: Text(
-                  '导入现成题库（TXT / MD / CSV / JSON）',
+                  '导入现成题库（Word / JSON / TXT / MD / CSV / PDF）',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                 ),
               ),
@@ -856,7 +919,7 @@ class _ImportScreenState extends State<ImportScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            '支持从 iPhone / iPad「文件 App · iCloud Drive」选文件或直接粘贴文本，自动识别章节、题型、选项与分点参考答案。',
+            '支持从 iPhone / iPad「文件 App · iCloud Drive · 微信另存文件」选取 Word (.docx/.doc)、JSON、CSV、TXT、MD、PDF 题库，或直接粘贴内容即时识别。',
             style: TextStyle(fontSize: 13, height: 1.45, color: secondary),
           ),
           const SizedBox(height: 14),
@@ -880,7 +943,12 @@ class _ImportScreenState extends State<ImportScreen> {
                         ),
                       )
                     : const Icon(Icons.folder_open_rounded, size: 18),
-                label: const Text('选择本地文件（iCloud / 文件 App）'),
+                label: const Text('选择本地文件（Word / JSON / 文本）'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _pasteClipboardAndParse,
+                icon: const Icon(Icons.content_paste_rounded, size: 17),
+                label: const Text('粘贴剪贴板'),
               ),
               OutlinedButton.icon(
                 onPressed: () =>
@@ -967,11 +1035,95 @@ class _ImportScreenState extends State<ImportScreen> {
             ],
           ),
           const SizedBox(height: 12),
+          if (_bankPreviewQuestions.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? AppColors.darkAnswerCard
+                    : AppColors.answerCardMint,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: isDark
+                      ? AppColors.darkAnswerBorder
+                      : AppColors.answerCardBorder,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.check_circle_rounded, color: accent, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '已识别 ${_bankPreviewQuestions.length} 道题（${_detectedFormat.label}）',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  FilledButton.tonal(
+                    onPressed: () => _saveImportedQuestions(
+                      questions: _bankPreviewQuestions,
+                      saveToExisting: _bankSaveToExisting,
+                      targetDeckId: _bankTargetDeckId,
+                      newTitle: _bankNewTitleController.text,
+                      newCategory: _bankNewCategoryController.text,
+                      onSavedClear: () {
+                        setState(() {
+                          _bankPreviewQuestions.clear();
+                          _expandedBankQuestionIds.clear();
+                        });
+                      },
+                    ),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: const Text('立即入库', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+          ] else if (_parseWarnings.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.errorSoft,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: AppColors.errorCoral.withValues(alpha: 0.4),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    Icons.error_outline_rounded,
+                    color: AppColors.errorCoral,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _parseWarnings.first,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.errorCoral,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           TextField(
             controller: _bankInputController,
             minLines: 8,
             maxLines: 15,
-            onChanged: (_) => setState(() {}),
+            onChanged: _onBankTextChanged,
             style: const TextStyle(fontSize: 13.5, height: 1.5),
             decoration: InputDecoration(
               hintText:
@@ -1186,7 +1338,7 @@ class _ImportScreenState extends State<ImportScreen> {
               const SizedBox(width: 8),
               const Expanded(
                 child: Text(
-                  '导入讲义 / PDF 智能提炼出题',
+                  '导入讲义 / Word / PDF 智能提炼出题',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                 ),
               ),
@@ -1194,7 +1346,7 @@ class _ImportScreenState extends State<ImportScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            '上传课程 PDF 讲义或粘贴课堂笔记，既可调用 AI 大模型深度命题，也可免 API Key 使用本地规则一键生成背诵题卡。',
+            '上传课程 Word (.docx/.doc)、PDF 讲义或粘贴课堂笔记，既可调用 AI 大模型深度命题，也可免 API Key 使用本地规则一键生成背诵题卡。',
             style: TextStyle(fontSize: 13, height: 1.45, color: secondary),
           ),
           const SizedBox(height: 14),
@@ -1218,7 +1370,7 @@ class _ImportScreenState extends State<ImportScreen> {
                         ),
                       )
                     : const Icon(Icons.upload_file_rounded, size: 18),
-                label: const Text('上传 PDF / MD / TXT 讲义'),
+                label: const Text('上传 Word / PDF / MD / TXT 讲义'),
               ),
               OutlinedButton.icon(
                 onPressed: _fillSampleLecture,
