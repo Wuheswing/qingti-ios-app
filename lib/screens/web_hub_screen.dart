@@ -54,10 +54,25 @@ class _WebHubScreenState extends State<WebHubScreen> {
 
   // 题卡生成与预览状态
   int _targetQuestionCount = 8;
+  final Set<QuestionType> _selectedQuestionTypes = {
+    QuestionType.singleChoice,
+    QuestionType.trueFalse,
+    QuestionType.fillBlank,
+    QuestionType.essay,
+    QuestionType.thinking,
+  };
   bool _isGeneratingCards = false;
   List<Question> _previewQuestions = const [];
   String _currentTopicTitle = '';
   String _currentSourceUrl = '';
+
+  static const List<QuestionType> _selectableQuestionTypes = [
+    QuestionType.singleChoice,
+    QuestionType.trueFalse,
+    QuestionType.fillBlank,
+    QuestionType.essay,
+    QuestionType.thinking,
+  ];
 
   static const List<String> _hotKeywordTags = [
     '制药过程安全',
@@ -292,6 +307,7 @@ class _WebHubScreenState extends State<WebHubScreen> {
         settings: widget.appState.settings,
         useAi: useAi,
         targetCount: _targetQuestionCount,
+        targetTypes: Set<QuestionType>.from(_selectedQuestionTypes),
       );
 
       if (!mounted) return;
@@ -539,110 +555,305 @@ class _WebHubScreenState extends State<WebHubScreen> {
             : null;
 
     var selectedType = existing?.type ?? QuestionType.shortAnswer;
+    var trueFalseValue = existing?.trueFalseCorrectValue ?? true;
+    var singleChoiceCorrect = existing != null &&
+            existing.correctOptionLabels.isNotEmpty
+        ? existing.correctOptionLabels.first.trim().toUpperCase()
+        : 'A';
+    if (!const {'A', 'B', 'C', 'D'}.contains(singleChoiceCorrect)) {
+      singleChoiceCorrect = 'A';
+    }
+
     final stemCtrl = TextEditingController(text: existing?.stem ?? '');
-    final answerCtrl = TextEditingController(
-      text: existing?.displayAnswerSummary == '暂无参考答案'
-          ? ''
-          : (existing?.displayAnswerSummary ?? ''),
-    );
+    final initialAnswerText = existing == null
+        ? ''
+        : (existing.type == QuestionType.fillBlank
+            ? existing.effectiveBlankAnswers.join('\n')
+            : (existing.displayAnswerSummary == '暂无参考答案'
+                ? ''
+                : existing.displayAnswerSummary));
+    final answerCtrl = TextEditingController(text: initialAnswerText);
     final explanationCtrl =
         TextEditingController(text: existing?.explanation ?? '');
 
+    final existingOptsByLabel = <String, String>{
+      if (existing != null)
+        for (final opt in existing.options)
+          opt.label.trim().toUpperCase(): opt.text,
+    };
+    final optACtrl =
+        TextEditingController(text: existingOptsByLabel['A'] ?? '');
+    final optBCtrl =
+        TextEditingController(text: existingOptsByLabel['B'] ?? '');
+    final optCCtrl =
+        TextEditingController(text: existingOptsByLabel['C'] ?? '');
+    final optDCtrl =
+        TextEditingController(text: existingOptsByLabel['D'] ?? '');
+
     const editableTypes = [
+      QuestionType.singleChoice,
+      QuestionType.trueFalse,
+      QuestionType.fillBlank,
+      QuestionType.essay,
       QuestionType.thinking,
       QuestionType.shortAnswer,
       QuestionType.termDefinition,
-      QuestionType.singleChoice,
-      QuestionType.fillBlank,
     ];
 
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text(existing == null ? '手动新增题卡' : '编辑预览题卡'),
-          content: SizedBox(
-            width: 460,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: editableTypes.map((t) {
-                      return ChoiceChip(
-                        label: Text(t.label, style: const TextStyle(fontSize: 12)),
-                        selected: selectedType == t,
-                        onSelected: (_) {
-                          setDialogState(() => selectedType = t);
-                        },
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: stemCtrl,
-                    maxLines: 2,
-                    decoration: const InputDecoration(
-                      labelText: '题干',
-                      border: OutlineInputBorder(),
+        builder: (ctx, setDialogState) {
+          final isDarkDialog = Theme.of(ctx).brightness == Brightness.dark;
+          final accent = isDarkDialog
+              ? AppColors.darkPrimaryGreen
+              : AppColors.primaryGreen;
+
+          String stemLabel;
+          switch (selectedType) {
+            case QuestionType.fillBlank:
+              stemLabel = '题干（使用 ________ 标记填空位置）';
+            case QuestionType.trueFalse:
+              stemLabel = '判断题陈述题干';
+            case QuestionType.essay:
+              stemLabel = '解答题题干';
+            default:
+              stemLabel = '题干';
+          }
+
+          return AlertDialog(
+            title: Text(existing == null ? '手动新增题卡' : '编辑预览题卡'),
+            content: SizedBox(
+              width: 460,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: editableTypes.map((t) {
+                        return ChoiceChip(
+                          label: Text(t.label, style: const TextStyle(fontSize: 12)),
+                          selected: selectedType == t,
+                          onSelected: (_) {
+                            setDialogState(() => selectedType = t);
+                          },
+                        );
+                      }).toList(),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: answerCtrl,
-                    maxLines: 6,
-                    decoration: const InputDecoration(
-                      labelText: '参考答案（支持“要点标题：详细说明”自动分点）',
-                      border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: stemCtrl,
+                      maxLines: 3,
+                      minLines: 2,
+                      decoration: InputDecoration(
+                        labelText: stemLabel,
+                        border: const OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: explanationCtrl,
-                    maxLines: 2,
-                    decoration: const InputDecoration(
-                      labelText: '解析 / 助记口诀（选填）',
-                      border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+                    if (selectedType == QuestionType.trueFalse) ...[
+                      const Text(
+                        '标准判断答案：',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: [
+                          ChoiceChip(
+                            label: const Text('✓ 正确'),
+                            selected: trueFalseValue,
+                            selectedColor: accent.withValues(alpha: 0.2),
+                            onSelected: (_) {
+                              setDialogState(() => trueFalseValue = true);
+                            },
+                          ),
+                          ChoiceChip(
+                            label: const Text('✕ 错误'),
+                            selected: !trueFalseValue,
+                            selectedColor:
+                                AppColors.errorCoral.withValues(alpha: 0.18),
+                            onSelected: (_) {
+                              setDialogState(() => trueFalseValue = false);
+                            },
+                          ),
+                        ],
+                      ),
+                    ] else if (selectedType == QuestionType.singleChoice) ...[
+                      const Text(
+                        '选项与正确答案：',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final entry in [
+                        ('A', optACtrl),
+                        ('B', optBCtrl),
+                        ('C', optCCtrl),
+                        ('D', optDCtrl),
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: TextField(
+                            controller: entry.$2,
+                            decoration: InputDecoration(
+                              isDense: true,
+                              labelText: '选项 ${entry.$1}',
+                              border: const OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      Wrap(
+                        spacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          const Text('正确项：', style: TextStyle(fontSize: 12.5)),
+                          for (final lbl in const ['A', 'B', 'C', 'D'])
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(lbl),
+                              selected: singleChoiceCorrect == lbl,
+                              onSelected: (_) {
+                                setDialogState(() => singleChoiceCorrect = lbl);
+                              },
+                            ),
+                        ],
+                      ),
+                    ] else if (selectedType == QuestionType.fillBlank) ...[
+                      TextField(
+                        controller: answerCtrl,
+                        maxLines: 4,
+                        minLines: 2,
+                        decoration: const InputDecoration(
+                          labelText: '每空标准答案（每行 1 空，同义词可用 | 分隔）',
+                          hintText: '第 1 空答案\n第 2 空答案',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ] else if (selectedType == QuestionType.essay) ...[
+                      TextField(
+                        controller: answerCtrl,
+                        maxLines: 6,
+                        minLines: 4,
+                        decoration: const InputDecoration(
+                          labelText: '分步参考解答（推荐“步骤 1：标题\\n详细推导”格式）',
+                          hintText: '步骤 1：明确概念与机理\n...\n\n步骤 2：关键推导与结论\n...',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ] else ...[
+                      TextField(
+                        controller: answerCtrl,
+                        maxLines: 6,
+                        decoration: const InputDecoration(
+                          labelText: '参考答案（支持“要点标题：详细说明”自动分点）',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: explanationCtrl,
+                      maxLines: 2,
+                      decoration: const InputDecoration(
+                        labelText: '解析 / 判断依据 / 助记口诀（选填）',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('保存卡片'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('保存卡片'),
+              ),
+            ],
+          );
+        },
       ),
     );
 
     if (confirmed != true || !mounted) return;
-    final cleanStem = stemCtrl.text.trim();
+    var cleanStem = stemCtrl.text.trim();
     if (cleanStem.isEmpty) {
       _showToast('题干不能为空');
       return;
     }
-    final cleanAns = answerCtrl.text.trim();
-    final parsedPoints = Question.parsePointsFromText(cleanAns);
+
+    final cleanExplanation = explanationCtrl.text.trim();
+    List<QuestionOption> builtOptions = const [];
+    List<String> builtCorrectLabels = const [];
+    List<String> builtBlankAnswers = const [];
+    List<AnswerPoint> builtPoints = const [];
+    String builtAnswerText = '';
+
+    if (selectedType == QuestionType.trueFalse) {
+      builtOptions = const [
+        QuestionOption(label: 'A', text: '正确'),
+        QuestionOption(label: 'B', text: '错误'),
+      ];
+      builtCorrectLabels = [trueFalseValue ? 'A' : 'B'];
+      builtAnswerText = trueFalseValue ? '正确答案：正确' : '正确答案：错误';
+    } else if (selectedType == QuestionType.fillBlank) {
+      if (!Question.blankPlaceholderPattern.hasMatch(cleanStem)) {
+        cleanStem = '$cleanStem（________）';
+      }
+      builtBlankAnswers = Question.parseBlankAnswersFromText(answerCtrl.text);
+      builtAnswerText = builtBlankAnswers.isEmpty
+          ? answerCtrl.text.trim()
+          : (builtBlankAnswers.length == 1
+              ? builtBlankAnswers.first
+              : [
+                  for (var i = 0; i < builtBlankAnswers.length; i++)
+                    '第 ${i + 1} 空：${builtBlankAnswers[i]}',
+                ].join('\n'));
+    } else if (selectedType == QuestionType.singleChoice) {
+      final candidateOpts = [
+        QuestionOption(label: 'A', text: optACtrl.text.trim()),
+        QuestionOption(label: 'B', text: optBCtrl.text.trim()),
+        QuestionOption(label: 'C', text: optCCtrl.text.trim()),
+        QuestionOption(label: 'D', text: optDCtrl.text.trim()),
+      ].where((o) => o.text.isNotEmpty).toList();
+      builtOptions = candidateOpts.isNotEmpty
+          ? candidateOpts
+          : (existing?.options ?? const []);
+      builtCorrectLabels = [singleChoiceCorrect];
+      builtAnswerText = '正确答案：$singleChoiceCorrect';
+    } else if (selectedType == QuestionType.essay) {
+      final cleanAns = answerCtrl.text.trim();
+      final parsed = Question.parsePointsFromText(cleanAns);
+      builtPoints = parsed.isNotEmpty
+          ? parsed
+          : (cleanAns.isNotEmpty
+              ? [AnswerPoint(title: '步骤 1：参考解答', detail: cleanAns)]
+              : const []);
+      builtAnswerText = cleanAns;
+    } else {
+      final cleanAns = answerCtrl.text.trim();
+      builtPoints = Question.parsePointsFromText(cleanAns);
+      builtAnswerText = cleanAns;
+    }
 
     setState(() {
       if (existing != null && editIndex != null) {
         final updated = existing.copyWith(
           type: selectedType,
           stem: cleanStem,
-          answerText: cleanAns,
-          answerPoints: parsedPoints,
-          explanation: explanationCtrl.text.trim(),
+          options: builtOptions,
+          correctOptionLabels: builtCorrectLabels,
+          blankAnswers: builtBlankAnswers,
+          answerText: builtAnswerText,
+          answerPoints: builtPoints,
+          explanation: cleanExplanation,
         );
         _previewQuestions = [..._previewQuestions]..[editIndex] = updated;
       } else {
@@ -653,9 +864,12 @@ class _WebHubScreenState extends State<WebHubScreen> {
           orderIndex: _previewQuestions.length,
           type: selectedType,
           stem: cleanStem,
-          answerText: cleanAns,
-          answerPoints: parsedPoints,
-          explanation: explanationCtrl.text.trim(),
+          options: builtOptions,
+          correctOptionLabels: builtCorrectLabels,
+          blankAnswers: builtBlankAnswers,
+          answerText: builtAnswerText,
+          answerPoints: builtPoints,
+          explanation: cleanExplanation,
           sourceUrl: _currentSourceUrl,
         );
         _previewQuestions = [..._previewQuestions, added];
@@ -1554,6 +1768,45 @@ class _WebHubScreenState extends State<WebHubScreen> {
             }),
           ],
         ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '生成题型（可多选）：',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: textSecondary,
+              ),
+            ),
+            ..._selectableQuestionTypes.map((type) {
+              final isSelected = _selectedQuestionTypes.contains(type);
+              return FilterChip(
+                visualDensity: VisualDensity.compact,
+                label: Text(type.label, style: const TextStyle(fontSize: 12)),
+                selected: isSelected,
+                selectedColor: primary.withValues(alpha: 0.16),
+                checkmarkColor: primary,
+                onSelected: (selected) {
+                  if (!selected && _selectedQuestionTypes.length <= 1) {
+                    _showToast('请至少保留 1 种生成题型');
+                    return;
+                  }
+                  setState(() {
+                    if (selected) {
+                      _selectedQuestionTypes.add(type);
+                    } else {
+                      _selectedQuestionTypes.remove(type);
+                    }
+                  });
+                },
+              );
+            }),
+          ],
+        ),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,
@@ -1795,7 +2048,37 @@ class _WebHubScreenState extends State<WebHubScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  if (q.options.isNotEmpty) ...[
+                  if (q.type == QuestionType.trueFalse) ...[
+                    _buildTrueFalsePreviewBlock(
+                      question: q,
+                      isDark: isDark,
+                      primary: primary,
+                      surface: surface,
+                      border: border,
+                      mintBg: mintBg,
+                      textPrimary: textPrimary,
+                      textSecondary: textSecondary,
+                    ),
+                  ] else if (q.type == QuestionType.fillBlank) ...[
+                    _buildFillBlankPreviewBlock(
+                      question: q,
+                      primary: primary,
+                      mintBg: mintBg,
+                      mintBorder: mintBorder,
+                      textPrimary: textPrimary,
+                      textSecondary: textSecondary,
+                    ),
+                  ] else if (q.type == QuestionType.essay) ...[
+                    _buildEssayPreviewBlock(
+                      question: q,
+                      points: points,
+                      primary: primary,
+                      mintBg: mintBg,
+                      mintBorder: mintBorder,
+                      textPrimary: textPrimary,
+                      textSecondary: textSecondary,
+                    ),
+                  ] else if (q.options.isNotEmpty) ...[
                     ...q.options.map((opt) {
                       final isRight = q.correctOptionLabels
                           .map((e) => e.toUpperCase())
@@ -1988,6 +2271,277 @@ class _WebHubScreenState extends State<WebHubScreen> {
             ),
           ),
       ],
+    );
+  }
+
+  Widget _buildFillBlankPreviewBlock({
+    required Question question,
+    required Color primary,
+    required Color mintBg,
+    required Color mintBorder,
+    required Color textPrimary,
+    required Color textSecondary,
+  }) {
+    final blanks = question.effectiveBlankAnswers;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: mintBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: mintBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '填空标准答案',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: primary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (blanks.isNotEmpty)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (var i = 0; i < blanks.length; i++)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: primary.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Text(
+                      '第 ${i + 1} 空：${blanks[i]}',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: textPrimary,
+                      ),
+                    ),
+                  ),
+              ],
+            )
+          else
+            Text(
+              question.displayAnswerSummary,
+              style: TextStyle(fontSize: 13, color: textPrimary),
+            ),
+          if (question.explanation.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              question.explanation.trim(),
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.45,
+                color: textSecondary,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTrueFalsePreviewBlock({
+    required Question question,
+    required bool isDark,
+    required Color primary,
+    required Color surface,
+    required Color border,
+    required Color mintBg,
+    required Color textPrimary,
+    required Color textSecondary,
+  }) {
+    final tfValue = question.trueFalseCorrectValue;
+    final isTrueRight = tfValue == true;
+    final isFalseRight = tfValue == false;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: isTrueRight ? mintBg : surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: isTrueRight ? primary : border,
+                  width: isTrueRight ? 1.5 : 1,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '✓ 正确',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight:
+                          isTrueRight ? FontWeight.w700 : FontWeight.w500,
+                      color: isTrueRight ? primary : textSecondary,
+                    ),
+                  ),
+                  if (isTrueRight) ...[
+                    const SizedBox(width: 6),
+                    Icon(Icons.check_circle_rounded, size: 15, color: primary),
+                  ],
+                ],
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: isFalseRight
+                    ? (isDark
+                        ? AppColors.errorCoral.withValues(alpha: 0.2)
+                        : AppColors.errorSoft)
+                    : surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: isFalseRight ? AppColors.errorCoral : border,
+                  width: isFalseRight ? 1.5 : 1,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '✕ 错误',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight:
+                          isFalseRight ? FontWeight.w700 : FontWeight.w500,
+                      color: isFalseRight ? AppColors.errorCoral : textSecondary,
+                    ),
+                  ),
+                  if (isFalseRight) ...[
+                    const SizedBox(width: 6),
+                    const Icon(
+                      Icons.check_circle_rounded,
+                      size: 15,
+                      color: AppColors.errorCoral,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+        if (question.explanation.trim().isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: mintBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              question.explanation.trim(),
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildEssayPreviewBlock({
+    required Question question,
+    required List<AnswerPoint> points,
+    required Color primary,
+    required Color mintBg,
+    required Color mintBorder,
+    required Color textPrimary,
+    required Color textSecondary,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: mintBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: mintBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.format_list_numbered_rounded, size: 15, color: primary),
+              const SizedBox(width: 5),
+              Text(
+                '参考解答（分步）',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: primary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (points.isNotEmpty)
+            ...List.generate(points.length, (pIdx) {
+              final pt = points[pIdx];
+              return Padding(
+                padding: EdgeInsets.only(
+                  bottom: pIdx == points.length - 1 ? 0 : 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      pt.title,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      pt.detail,
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.48,
+                        color: textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            })
+          else
+            Text(
+              question.displayAnswerSummary,
+              style: TextStyle(
+                fontSize: 13.5,
+                height: 1.5,
+                color: textPrimary,
+              ),
+            ),
+        ],
+      ),
     );
   }
 

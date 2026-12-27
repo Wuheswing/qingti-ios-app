@@ -542,5 +542,269 @@ void main() {
       expect(find.text('并入现有题库'), findsOneWidget);
       expect(find.text('热传导'), findsOneWidget);
     });
+
+    testWidgets('iPhone 窄屏与 iPad 宽屏下渲染多题型 FilterChip 无溢出，切换题型并免 Key 生成预览正常', (tester) async {
+      final appState = AppStateController()..initializeInMemory();
+
+      // 1) iPhone 390x844 尺寸验证多题型芯片与切换、生成预览无溢出
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WebHubScreen(appState: appState),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('生成题型（可多选）：'), findsOneWidget);
+      for (final label in const ['单选题', '判断题', '填空题', '解答题', '思考题']) {
+        expect(find.widgetWithText(FilterChip, label), findsOneWidget);
+      }
+
+      // 切到 URL 抓取模式并输入测试资料
+      await tester.tap(find.text('网页链接(URL)抓取'));
+      await tester.pumpAndSettle();
+
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(1), '热失控与本质安全');
+      await tester.enterText(
+        fields.at(2),
+        '# 最大合成反应温度\n'
+        '最大合成反应温度（MTSR）是指在目标合成反应冷却失效时，未反应物料继续绝热放热所能达到的最高体系温度。\n\n'
+        '## 本质安全设计原则\n'
+        '- 最小化：减少危险化学品在反应器内的在线持液量。\n'
+        '- 替代：采用低毒高闪点溶剂替换高危易燃溶剂。\n'
+        '- 缓和：在更温和的温度与压力条件下开展反应。',
+      );
+      await tester.pump();
+
+      // 取消勾选「单选题」与「思考题」，仅保留「判断题」「填空题」「解答题」
+      final mobileList = find.byType(ListView).first;
+      final mobileScrollable = find
+          .descendant(
+            of: mobileList,
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('免 Key 本地规则一键转题卡'),
+        220,
+        scrollable: mobileScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilterChip, '单选题'));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilterChip, '思考题'));
+      await tester.pump();
+
+      await tester.tap(find.text('免 Key 本地规则一键转题卡'));
+      await tester.pumpAndSettle();
+
+      // 滚动查看预览区，验证三类新题型预览胶囊与标识正常渲染且无溢出
+      await tester.scrollUntilVisible(
+        find.text('保存为新题库'),
+        220,
+        scrollable: mobileScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      // 向下继续滚动加载后续预览卡片
+      await tester.scrollUntilVisible(
+        find.text('填空标准答案').first,
+        220,
+        scrollable: mobileScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('填空标准答案'), findsWidgets);
+      expect(find.textContaining('第 1 空：'), findsWidgets);
+
+      await tester.scrollUntilVisible(
+        find.text('参考解答（分步）').first,
+        220,
+        scrollable: mobileScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('参考解答（分步）'), findsWidgets);
+
+      // 回滚验证判断题标识
+      await tester.scrollUntilVisible(
+        find.text('✓ 正确').first,
+        -220,
+        scrollable: mobileScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('✓ 正确'), findsWidgets);
+      expect(find.text('✕ 错误'), findsWidgets);
+      expect(tester.takeException(), isNull);
+
+      // 2) iPad 1180x820 宽屏双栏工作台下同样无溢出且所有题型芯片可见
+      tester.view.physicalSize = const Size(1180, 820);
+      await tester.pumpAndSettle();
+
+      expect(find.text('生成题型（可多选）：'), findsOneWidget);
+      for (final label in const ['单选题', '判断题', '填空题', '解答题', '思考题']) {
+        expect(find.widgetWithText(FilterChip, label), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('7. 多题型转换规格验证（填空题 / 判断题 / 解答题）', () {
+    test('convertMaterialsToQuestions (useAi: false) 按 targetTypes 精准均衡生成填空、判断、解答题并带 sourceUrl', () async {
+      const material = '''
+# 最大合成反应温度
+最大合成反应温度（MTSR）是指在目标合成反应冷却失效时，由于未反应物料继续绝热放热所能达到的最高体系温度。MTSR 是判断失控合成反应是否触发二次分解的关键温度阈值。
+
+## 本质安全设计四大原则
+- 最小化：显著减少危险化学品在反应器内的在线持液量。
+- 替代：采用低毒高闪点溶剂替换高危易燃溶剂。
+- 缓和：在更温和的温度与压力条件下开展反应。
+- 简化：消除冗余复杂管线以减少人为误操作概率。
+
+## 制药溶剂安全防控措施
+1. 防火防爆：低闪点有机溶剂车间必须采用氮气惰化保护与静电跨接接地。
+2. 职业健康防护：采用密闭投料与局部排风，减少有机蒸气职业暴露。
+''';
+
+      const sourceUrl = 'https://zh.wikipedia.org/wiki/本质安全';
+      const targetTypes = {
+        QuestionType.fillBlank,
+        QuestionType.trueFalse,
+        QuestionType.essay,
+      };
+
+      final service = WebSearchService();
+      final cards = await service.convertMaterialsToQuestions(
+        topicTitle: '反应安全与本质安全',
+        combinedContent: material,
+        sourceUrl: sourceUrl,
+        settings: const AppSettings(),
+        useAi: false,
+        targetCount: 6,
+        targetTypes: targetTypes,
+      );
+
+      expect(cards.length, 6);
+      for (final card in cards) {
+        expect(targetTypes.contains(card.type), isTrue);
+        expect(card.sourceUrl, sourceUrl);
+        expect(card.stem.trim(), isNotEmpty);
+      }
+
+      final fillBlanks =
+          cards.where((c) => c.type == QuestionType.fillBlank).toList();
+      final trueFalses =
+          cards.where((c) => c.type == QuestionType.trueFalse).toList();
+      final essays = cards.where((c) => c.type == QuestionType.essay).toList();
+
+      expect(fillBlanks.length, 2);
+      expect(trueFalses.length, 2);
+      expect(essays.length, 2);
+
+      for (final q in fillBlanks) {
+        expect(q.stem, contains('________'));
+        expect(q.effectiveBlankAnswers, isNotEmpty);
+      }
+
+      for (final q in trueFalses) {
+        expect(q.trueFalseCorrectValue, isNotNull);
+        expect(q.effectiveOptions.length, 2);
+        expect(q.correctOptionLabels, isNotEmpty);
+      }
+
+      for (final q in essays) {
+        expect(q.effectiveAnswerPoints.length, greaterThanOrEqualTo(2));
+        expect(q.effectiveAnswerPoints.first.title, contains('步骤 1'));
+      }
+    });
+
+    test('convertMaterialsToQuestions (useAi: true) 传递 targetTypes 约束并正确解析 blankAnswers / blanks / essay', () async {
+      String capturedRequestBody = '';
+      final mockClient = MockClient((request) async {
+        capturedRequestBody = utf8.decode(request.bodyBytes);
+        return _utf8JsonResponse({
+          'choices': [
+            {
+              'message': {
+                'content': jsonEncode([
+                  {
+                    'type': 'fillBlank',
+                    'stem': 'HAZOP 分析以 ________ 为引导词，系统识别 ________ 的偏差。',
+                    'blanks': ['引导词|Guide Words', '工艺参数'],
+                    'explanation': 'HAZOP 核心定义',
+                  },
+                  {
+                    'type': 'trueFalse',
+                    'stem': '判断：MTSR 高于 TD24 时意味着合成失控可能触发二次分解反应。',
+                    'options': [
+                      {'label': 'A', 'text': '正确'},
+                      {'label': 'B', 'text': '错误'},
+                    ],
+                    'correctOptionLabels': ['A'],
+                    'explanation': '符合 Stoessel 临界度评估判据。',
+                  },
+                  {
+                    'type': 'essay',
+                    'stem': '结合 Stoessel 评估框架，分步阐述间歇反应热风险评估流程。',
+                    'answerPoints': [
+                      {'title': '步骤 1：测定工艺温度参数', 'detail': '获取 Tp、MTSR、MTT 与 TD24。'},
+                      {'title': '步骤 2：划分临界度等级', 'detail': '比较四者高低顺序并制定工程控制措施。'},
+                    ],
+                    'explanation': '热风险五级分类法',
+                  },
+                  {
+                    'type': 'singleChoice',
+                    'stem': '此题不在目标题型内，应被严格过滤。',
+                    'options': [
+                      {'label': 'A', 'text': '1'},
+                      {'label': 'B', 'text': '2'},
+                    ],
+                    'correctOptionLabels': ['A'],
+                  },
+                ]),
+              },
+            },
+          ],
+        });
+      });
+
+      final service = WebSearchService(client: mockClient);
+      const targetTypes = {
+        QuestionType.fillBlank,
+        QuestionType.trueFalse,
+        QuestionType.essay,
+      };
+
+      final cards = await service.convertMaterialsToQuestions(
+        topicTitle: '过程热风险',
+        combinedContent: 'HAZOP 与 Stoessel 反应热风险评估正文资料。',
+        sourceUrl: 'https://example.com/stoessel',
+        settings: const AppSettings(aiApiKey: 'sk-test-key'),
+        useAi: true,
+        targetCount: 3,
+        targetTypes: targetTypes,
+      );
+
+      expect(capturedRequestBody, contains('fillBlank'));
+      expect(capturedRequestBody, contains('trueFalse'));
+      expect(capturedRequestBody, contains('essay'));
+      expect(cards.length, 3);
+      expect(cards.every((c) => targetTypes.contains(c.type)), isTrue);
+      expect(cards.every((c) => c.sourceUrl == 'https://example.com/stoessel'), isTrue);
+
+      final fb = cards.firstWhere((c) => c.type == QuestionType.fillBlank);
+      expect(fb.effectiveBlankAnswers, ['引导词|Guide Words', '工艺参数']);
+
+      final tf = cards.firstWhere((c) => c.type == QuestionType.trueFalse);
+      expect(tf.trueFalseCorrectValue, isTrue);
+
+      final essay = cards.firstWhere((c) => c.type == QuestionType.essay);
+      expect(essay.effectiveAnswerPoints.length, 2);
+      expect(essay.effectiveAnswerPoints.first.title, '步骤 1：测定工艺温度参数');
+    });
   });
 }

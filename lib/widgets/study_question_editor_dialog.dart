@@ -46,9 +46,11 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
   late TextEditingController _answerCtrl;
   late TextEditingController _explanationCtrl;
   late List<TextEditingController> _optionCtrls;
+  late List<TextEditingController> _blankAnswerCtrls;
   late Set<String> _correctLabels;
 
   static const List<String> _alphabet = ['A', 'B', 'C', 'D', 'E', 'F'];
+  static const int _maxBlanks = 12;
 
   @override
   void initState() {
@@ -62,9 +64,10 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
               : '第 1 章  默认章节'),
     );
     _stemCtrl = TextEditingController(text: q?.stem ?? '');
-    final initialAnswer = (q != null && q.answerPoints.isNotEmpty && q.answerText.trim().isEmpty)
-        ? q.answerPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n')
-        : (q?.answerText ?? '');
+    final initialAnswer =
+        (q != null && q.answerPoints.isNotEmpty && q.answerText.trim().isEmpty)
+            ? q.answerPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n')
+            : (q?.answerText ?? '');
     _answerCtrl = TextEditingController(text: initialAnswer);
     _explanationCtrl = TextEditingController(text: q?.explanation ?? '');
 
@@ -84,9 +87,28 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
         TextEditingController(text: ''),
       ];
     }
-    _correctLabels = {
-      ...(q?.correctOptionLabels.map((e) => e.toUpperCase()) ?? const ['A']),
-    };
+
+    if (q != null && q.type == QuestionType.fillBlank) {
+      final existingBlanks = q.effectiveBlankAnswers;
+      if (existingBlanks.isNotEmpty) {
+        _blankAnswerCtrls = existingBlanks
+            .map((a) => TextEditingController(text: a))
+            .toList();
+      } else {
+        _blankAnswerCtrls = [TextEditingController()];
+      }
+    } else {
+      _blankAnswerCtrls = [TextEditingController()];
+    }
+
+    if (_type == QuestionType.trueFalse && q != null) {
+      final tfVal = q.trueFalseCorrectValue ?? true;
+      _correctLabels = {tfVal ? 'A' : 'B'};
+    } else {
+      _correctLabels = {
+        ...(q?.correctOptionLabels.map((e) => e.toUpperCase()) ?? const ['A']),
+      };
+    }
   }
 
   @override
@@ -96,6 +118,9 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
     _answerCtrl.dispose();
     _explanationCtrl.dispose();
     for (final c in _optionCtrls) {
+      c.dispose();
+    }
+    for (final c in _blankAnswerCtrls) {
       c.dispose();
     }
     super.dispose();
@@ -126,8 +151,45 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
         } else if (_correctLabels.isEmpty) {
           _correctLabels = {'A'};
         }
+      } else if (newType == QuestionType.fillBlank) {
+        if (_blankAnswerCtrls.isEmpty) {
+          _blankAnswerCtrls.add(TextEditingController());
+        }
       }
     });
+  }
+
+  void _insertBlankPlaceholder() {
+    const token = '________';
+    final text = _stemCtrl.text;
+    final sel = _stemCtrl.selection;
+    String nextText;
+    int nextOffset;
+
+    if (sel.isValid && sel.start >= 0 && sel.end <= text.length) {
+      nextText = text.replaceRange(sel.start, sel.end, token);
+      nextOffset = sel.start + token.length;
+    } else {
+      nextText = '$text$token';
+      nextOffset = nextText.length;
+    }
+
+    _stemCtrl.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+
+    final placeholderCount =
+        Question.blankPlaceholderPattern.allMatches(nextText).length;
+    if (placeholderCount > _blankAnswerCtrls.length &&
+        _blankAnswerCtrls.length < _maxBlanks) {
+      setState(() {
+        while (_blankAnswerCtrls.length < placeholderCount &&
+            _blankAnswerCtrls.length < _maxBlanks) {
+          _blankAnswerCtrls.add(TextEditingController());
+        }
+      });
+    }
   }
 
   void _save() {
@@ -145,8 +207,16 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
 
     List<QuestionOption> builtOptions = const [];
     List<String> builtCorrect = const [];
+    List<String> builtBlankAnswers = const [];
 
-    if (_type.isObjective) {
+    if (_type == QuestionType.trueFalse) {
+      builtOptions = const [
+        QuestionOption(label: 'A', text: '正确'),
+        QuestionOption(label: 'B', text: '错误'),
+      ];
+      final isTrue = !_correctLabels.contains('B');
+      builtCorrect = [isTrue ? 'A' : 'B'];
+    } else if (_type.isChoice) {
       final opts = <QuestionOption>[];
       for (var i = 0; i < _optionCtrls.length && i < _alphabet.length; i++) {
         final txt = _optionCtrls[i].text.trim();
@@ -169,10 +239,43 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
     }
 
     var rawAnswer = _answerCtrl.text.trim();
-    if (rawAnswer.isEmpty && _type.isObjective && builtCorrect.isNotEmpty) {
-      rawAnswer = '正确答案：${builtCorrect.join('、')}';
+    List<AnswerPoint> parsedPoints;
+
+    if (_type == QuestionType.fillBlank) {
+      builtBlankAnswers = _blankAnswerCtrls
+          .map((c) => c.text.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (builtBlankAnswers.isNotEmpty) {
+        rawAnswer = [
+          for (var i = 0; i < builtBlankAnswers.length; i++)
+            '第 ${i + 1} 空：${builtBlankAnswers[i]}',
+        ].join('\n');
+        parsedPoints = [
+          for (var i = 0; i < builtBlankAnswers.length; i++)
+            AnswerPoint(
+              title: '第 ${i + 1} 空',
+              detail: builtBlankAnswers[i]
+                  .split('|')
+                  .map((e) => e.trim())
+                  .where((e) => e.isNotEmpty)
+                  .join(' / '),
+            ),
+        ];
+      } else {
+        parsedPoints = const [];
+      }
+    } else {
+      if (rawAnswer.isEmpty && _type == QuestionType.trueFalse) {
+        final isTrue = builtCorrect.isNotEmpty && builtCorrect.first == 'A';
+        rawAnswer = isTrue ? '正确答案：A（正确）' : '正确答案：B（错误）';
+      } else if (rawAnswer.isEmpty &&
+          _type.isChoice &&
+          builtCorrect.isNotEmpty) {
+        rawAnswer = '正确答案：${builtCorrect.join('、')}';
+      }
+      parsedPoints = Question.parsePointsFromText(rawAnswer);
     }
-    final parsedPoints = Question.parsePointsFromText(rawAnswer);
 
     final base = widget.existingQuestion;
     final result = Question(
@@ -184,6 +287,7 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
       stem: stem,
       options: builtOptions,
       correctOptionLabels: builtCorrect,
+      blankAnswers: builtBlankAnswers,
       answerText: rawAnswer,
       answerPoints: parsedPoints,
       explanation: _explanationCtrl.text.trim(),
@@ -301,17 +405,66 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
                         ),
                       ],
                       const SizedBox(height: 18),
+                      if (_type == QuestionType.fillBlank) ...[
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '题干与挖空位置',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _insertBlankPlaceholder,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: primaryGreen,
+                                visualDensity: VisualDensity.compact,
+                                side: BorderSide(
+                                  color: primaryGreen.withValues(alpha: 0.6),
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.space_bar_rounded,
+                                size: 17,
+                              ),
+                              label: const Text('+ 插入空格 (____)'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                      ],
                       TextField(
                         controller: _stemCtrl,
                         minLines: 2,
                         maxLines: 5,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: '题干内容 *',
-                          hintText: '输入题目问题或名词...',
-                          border: OutlineInputBorder(),
+                          hintText: _type == QuestionType.fillBlank
+                              ? '输入题干，点击上方按钮或输入 ________ 标记空格...'
+                              : '输入题目问题或名词...',
+                          border: const OutlineInputBorder(),
                         ),
                       ),
-                      if (_type.isObjective) ...[
+
+                      // True/False dedicated big toggle cards
+                      if (_type == QuestionType.trueFalse) ...[
+                        const SizedBox(height: 18),
+                        const Text(
+                          '标准答案',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _buildTrueFalseSelector(isDark, primaryGreen),
+                      ],
+
+                      // Single / Multiple Choice options editor
+                      if (_type.isChoice) ...[
                         const SizedBox(height: 18),
                         Row(
                           children: [
@@ -326,8 +479,7 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
                                 ),
                               ),
                             ),
-                            if (_type != QuestionType.trueFalse &&
-                                _optionCtrls.length < _alphabet.length)
+                            if (_optionCtrls.length < _alphabet.length)
                               TextButton.icon(
                                 onPressed: () {
                                   setState(() {
@@ -392,7 +544,6 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
                                 Expanded(
                                   child: TextField(
                                     controller: _optionCtrls[i],
-                                    readOnly: _type == QuestionType.trueFalse,
                                     decoration: InputDecoration(
                                       hintText: '选项 ${_alphabet[i]} 内容',
                                       border: const OutlineInputBorder(),
@@ -400,8 +551,7 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
                                     ),
                                   ),
                                 ),
-                                if (_type != QuestionType.trueFalse &&
-                                    _optionCtrls.length > 2)
+                                if (_optionCtrls.length > 2)
                                   IconButton(
                                     icon: const Icon(
                                       Icons.remove_circle_outline,
@@ -418,19 +568,121 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
                             ),
                           ),
                       ],
-                      const SizedBox(height: 18),
-                      TextField(
-                        controller: _answerCtrl,
-                        minLines: 4,
-                        maxLines: 10,
-                        decoration: const InputDecoration(
-                          labelText: '参考答案（支持分点标题自动排版）',
-                          hintText:
-                              '示例：\n诱因多\n多品种、间歇生产和频繁切换容易引起误投料。\n\n发展快\n反应失控可导致温压骤升。',
-                          alignLabelWithHint: true,
-                          border: OutlineInputBorder(),
+
+                      // Fill-in-the-blank dynamic per-blank answers editor
+                      if (_type == QuestionType.fillBlank) ...[
+                        const SizedBox(height: 18),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '逐空标准答案',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            if (_blankAnswerCtrls.length < _maxBlanks)
+                              TextButton.icon(
+                                onPressed: () {
+                                  setState(() {
+                                    _blankAnswerCtrls.add(
+                                      TextEditingController(),
+                                    );
+                                  });
+                                },
+                                icon: const Icon(
+                                  Icons.playlist_add_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('+ 添加一空'),
+                              ),
+                          ],
                         ),
-                      ),
+                        Text(
+                          '提示：可用 | 分隔多个等价答案，例如 引导词|Guide Words',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        for (var i = 0; i < _blankAnswerCtrls.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? AppColors.darkAnswerCard
+                                        : AppColors.answerCardMint,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '第 ${i + 1} 空',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: primaryGreen,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: TextField(
+                                    key: ValueKey('editor_blank_answer_$i'),
+                                    controller: _blankAnswerCtrls[i],
+                                    decoration: InputDecoration(
+                                      labelText: '第 ${i + 1} 空答案',
+                                      hintText: '如：引导词|Guide Words',
+                                      border: const OutlineInputBorder(),
+                                      isDense: true,
+                                    ),
+                                  ),
+                                ),
+                                if (_blankAnswerCtrls.length > 1)
+                                  IconButton(
+                                    tooltip: '删除该空',
+                                    icon: const Icon(
+                                      Icons.remove_circle_outline,
+                                      size: 20,
+                                    ),
+                                    onPressed: () {
+                                      setState(() {
+                                        final c = _blankAnswerCtrls.removeAt(i);
+                                        c.dispose();
+                                      });
+                                    },
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ] else ...[
+                        const SizedBox(height: 18),
+                        TextField(
+                          controller: _answerCtrl,
+                          minLines: _type == QuestionType.essay ? 5 : 4,
+                          maxLines: 10,
+                          decoration: InputDecoration(
+                            labelText: _type == QuestionType.essay
+                                ? '参考解答（建议按「步骤 1：...」分段排版）'
+                                : '参考答案（支持分点标题自动排版）',
+                            hintText: _type == QuestionType.essay
+                                ? '示例：\n步骤 1：计算最高合成温度 MTSR\nMTSR = Tp + X × ΔTad = 115℃。\n\n步骤 2：提出防控措施\n改为受控半间歇滴加降低热累积度。'
+                                : '示例：\n诱因多\n多品种、间歇生产和频繁切换容易引起误投料。\n\n发展快\n反应失控可导致温压骤升。',
+                            alignLabelWithHint: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 18),
                       TextField(
                         controller: _explanationCtrl,
@@ -451,6 +703,93 @@ class _StudyQuestionEditorSheetState extends State<StudyQuestionEditorSheet> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildTrueFalseSelector(bool isDark, Color primaryGreen) {
+    final isTrueSelected = !_correctLabels.contains('B');
+
+    Widget buildToggleCard({
+      required bool value,
+      required bool isSelected,
+    }) {
+      final accent = value ? primaryGreen : AppColors.errorCoral;
+      final bgColor = isSelected
+          ? (value
+              ? (isDark ? AppColors.darkAnswerCard : AppColors.answerCardMint)
+              : (isDark
+                  ? AppColors.errorCoral.withValues(alpha: 0.18)
+                  : AppColors.errorSoft))
+          : (isDark ? AppColors.darkBackground : AppColors.lightSurface);
+      final borderColor = isSelected
+          ? accent
+          : (isDark ? AppColors.darkDivider : AppColors.divider);
+
+      return Expanded(
+        child: Material(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            key: ValueKey('editor_tf_${value ? 'true' : 'false'}'),
+            onTap: () {
+              setState(() {
+                _correctLabels = {value ? 'A' : 'B'};
+              });
+            },
+            borderRadius: BorderRadius.circular(14),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: borderColor,
+                  width: isSelected ? 1.8 : 1.0,
+                ),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      isSelected
+                          ? Icons.radio_button_checked_rounded
+                          : Icons.radio_button_unchecked_rounded,
+                      size: 19,
+                      color: isSelected
+                          ? accent
+                          : (isDark
+                              ? AppColors.darkTextSecondary
+                              : AppColors.textSecondary),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      value ? '✓ 正确' : '✕ 错误',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: isSelected
+                            ? accent
+                            : (isDark
+                                ? AppColors.darkTextPrimary
+                                : AppColors.textPrimary),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        buildToggleCard(value: true, isSelected: isTrueSelected),
+        const SizedBox(width: 12),
+        buildToggleCard(value: false, isSelected: !isTrueSelected),
+      ],
     );
   }
 }

@@ -1243,7 +1243,8 @@ class WebSearchService {
 
   /// 将联网检索资料或抓取的网页正文一键转化为结构化题库卡片列表。
   /// - `useAi == true`：调用 `settings` 中配置的 OpenAI 兼容大模型出题制卡；
-  /// - `useAi == false`：免 Key 本地规则智能切分标题层级、定义句与要点段落生成背题/自测卡片。
+  /// - `useAi == false`：免 Key 本地规则智能切分标题层级、定义句与要点段落生成背题/自测卡片；
+  /// - `targetTypes`：可选目标题型集合（为空时自动均衡产出多题型；非空时严格按所选题型均衡生成）。
   Future<List<Question>> convertMaterialsToQuestions({
     required String topicTitle,
     required String combinedContent,
@@ -1251,6 +1252,7 @@ class WebSearchService {
     required AppSettings settings,
     required bool useAi,
     int targetCount = 8,
+    Set<QuestionType>? targetTypes,
   }) async {
     final cleanContent = combinedContent.trim();
     if (cleanContent.isEmpty) {
@@ -1260,6 +1262,10 @@ class WebSearchService {
     final safeCount = targetCount.clamp(1, 25);
     final chapterName =
         topicTitle.trim().isEmpty ? '网络资料精编' : topicTitle.trim();
+    final effectiveTargetTypes =
+        (targetTypes != null && targetTypes.isNotEmpty)
+            ? Set<QuestionType>.from(targetTypes)
+            : null;
 
     if (useAi) {
       if (!settings.hasAiKey) {
@@ -1272,26 +1278,56 @@ class WebSearchService {
           ? '${cleanContent.substring(0, 7500)}\n...(后略)'
           : cleanContent;
 
+      final allowedTypes = effectiveTargetTypes != null
+          ? _orderedQuestionTypes(effectiveTargetTypes)
+          : const <QuestionType>[
+              QuestionType.singleChoice,
+              QuestionType.multipleChoice,
+              QuestionType.trueFalse,
+              QuestionType.fillBlank,
+              QuestionType.essay,
+              QuestionType.thinking,
+              QuestionType.shortAnswer,
+              QuestionType.termDefinition,
+            ];
+
+      final allowedTypeNames = allowedTypes.map((t) => t.name).join(' | ');
+      final allowedTypeDesc =
+          allowedTypes.map((t) => '${t.label}(${t.name})').join('、');
+
+      final typeConstraintLine = effectiveTargetTypes != null
+          ? '【题型强约束】只允许输出以下用户勾选的题型：$allowedTypeDesc，严禁输出列表之外的其他题型，且各类题型数量尽量均衡分布。'
+          : '【题型分布】请均衡覆盖多种题型（可包含：$allowedTypeDesc）。';
+
       final systemPrompt =
-          '你是专业考试命题专家。请根据用户提供的学习资料，提炼生成 $safeCount 道高质量复习题卡（包含带分点 answerPoints 的简答题/思考题/名词解释，以及适量单选题）。\n'
+          '你是专业考试命题专家。请根据用户提供的学习资料，提炼生成 $safeCount 道高质量复习题卡。\n'
+          '$typeConstraintLine\n'
           '必须严格只输出合法的 JSON 数组（不要加任何多余解释文字），数组中每个元素结构如下：\n'
           '[\n'
           '  {\n'
-          '    "type": "shortAnswer | thinking | termDefinition | singleChoice",\n'
-          '    "stem": "题干内容",\n'
-          '    "options": [{"label": "A", "text": "选项A"}, {"label": "B", "text": "选项B"}, {"label": "C", "text": "选项C"}, {"label": "D", "text": "选项D"}],\n'
+          '    "type": "$allowedTypeNames",\n'
+          '    "stem": "题干内容（填空题必须用 ________ 标记每个空格）",\n'
+          '    "options": [{"label": "A", "text": "选项A"}, {"label": "B", "text": "选项B"}],\n'
           '    "correctOptionLabels": ["A"],\n'
-          '    "answerPoints": [{"title": "要点标题(4-12字)", "detail": "具体阐述内容"}],\n'
+          '    "blankAnswers": ["第1空标准答案", "第2空标准答案"],\n'
+          '    "answerPoints": [{"title": "步骤 1：要点标题", "detail": "具体阐述内容"}],\n'
           '    "answerText": "完整参考答案文本",\n'
-          '    "explanation": "解析或记忆口诀"\n'
+          '    "explanation": "解析、判断依据或助记口诀"\n'
           '  }\n'
           ']\n'
-          '注意：主观题（shortAnswer/thinking/termDefinition）必须提供 2~4 个清晰的 answerPoints，options 留空数组；单选题（singleChoice）必须提供 A/B/C/D 四个选项和 correctOptionLabels。';
+          '各题型格式要求：\n'
+          '1. singleChoice（单选题）：提供 A/B/C/D 四个 options，correctOptionLabels 为单元素数组如 ["A"]，blankAnswers 留空数组。\n'
+          '2. multipleChoice（多选题）：提供 A/B/C/D 四个 options，correctOptionLabels 为 2~4 个正确标签，blankAnswers 留空数组。\n'
+          '3. trueFalse（判断题）：options 固定为 [{"label": "A", "text": "正确"}, {"label": "B", "text": "错误"}]，correctOptionLabels 为 ["A"] 或 ["B"]，explanation 须写明正误依据。\n'
+          '4. fillBlank（填空题）：stem 中必须使用 ________（8个下划线）标出 1~3 个核心空格，blankAnswers 数组严格按空格顺序填入标准答案（同义答案可用 | 分隔），options 留空数组。\n'
+          '5. essay（解答题）：必须提供 2~4 个分步 answerPoints（title 使用“步骤 1：...”、“步骤 2：...”格式），detail 给出清晰推导/阐述过程，options 留空数组。\n'
+          '6. thinking / shortAnswer / termDefinition：提供 2~4 个结构化 answerPoints，options 与 blankAnswers 留空数组。';
 
       final userPrompt =
           '专题名称：$chapterName\n'
           '参考来源：$sourceUrl\n'
-          '目标题量：$safeCount 题\n\n'
+          '目标题量：$safeCount 题\n'
+          '限定题型：$allowedTypeDesc\n\n'
           '资料正文：\n$truncatedMaterial';
 
       final rawReply = await _callOpenAiChatCompletion(
@@ -1301,16 +1337,17 @@ class WebSearchService {
         timeout: const Duration(seconds: 40),
       );
 
-      final parsedAiQuestions = _parseAiQuestionsJson(
+      final parsedAiQuestions = parseAiQuestionsJson(
         rawReply,
         chapterName: chapterName,
         sourceUrl: sourceUrl,
+        targetTypes: effectiveTargetTypes,
       );
 
       if (parsedAiQuestions.isNotEmpty) {
         return parsedAiQuestions;
       }
-      // 若大模型返回格式异常，自动兜底采用本地规则保证出题成功
+      // 若大模型返回格式异常或全部不符合题型约束，自动兜底采用本地规则保证出题成功
     }
 
     return buildRuleBasedQuestions(
@@ -1318,16 +1355,19 @@ class WebSearchService {
       combinedContent: cleanContent,
       sourceUrl: sourceUrl,
       targetCount: safeCount,
+      targetTypes: effectiveTargetTypes,
     );
   }
 
   /// 免 Key 本地规则建库引擎：
-  /// 按正文标题层级、定义句、列表与要点段落智能切分为结构化 `Question` 卡片（附带 `sourceUrl` 溯源）
+  /// 按正文标题层级、定义句、列表与要点段落智能切分为结构化 `Question` 卡片（附带 `sourceUrl` 溯源）。
+  /// 当 [targetTypes] 非空时，严格只输出用户所选题型并保持各类题型数量均衡。
   static List<Question> buildRuleBasedQuestions({
     required String topicTitle,
     required String combinedContent,
     required String sourceUrl,
     int targetCount = 8,
+    Set<QuestionType>? targetTypes,
   }) {
     final normalized = _normalizeMultilineText(combinedContent);
     if (normalized.isEmpty) return const [];
@@ -1344,7 +1384,6 @@ class WebSearchService {
     final expandedSections = <_MaterialSection>[];
     for (final sec in sections) {
       if (sections.length < safeTarget && sec.bodyParagraphs.length >= 3) {
-        // 先保留有列表聚合的块，或按 2 段一组切分长文
         final hasBullets = sec.bodyParagraphs.any(_isBulletOrNumberedLine);
         if (hasBullets) {
           expandedSections.add(sec);
@@ -1370,7 +1409,30 @@ class WebSearchService {
       }
     }
 
+    // 提炼结构化事实与概念池，供填空题、判断题、选择题、解答题共用
+    final facts = _extractMaterialFacts(
+      expandedSections,
+      defaultChapter: chapter,
+      fallbackUrl: cleanUrl,
+    );
+
+    // 路径 A：用户显式指定了目标题型集合 -> 严格按所选题型均衡生成
+    if (targetTypes != null && targetTypes.isNotEmpty) {
+      return _buildTargetedRuleQuestions(
+        sections: expandedSections,
+        facts: facts,
+        normalizedText: normalized,
+        chapter: chapter,
+        sourceUrl: cleanUrl,
+        targetCount: safeTarget,
+        targetTypes: targetTypes,
+        nowMicros: nowMicros,
+      );
+    }
+
+    // 路径 B：未指定 targetTypes -> 保留既有高质量自然切分，并按剩余额度均衡补充多题型
     final questions = <Question>[];
+    final usedStems = <String>{};
     final conceptPairsForQuiz = <({String term, String summary, String url})>[];
 
     for (final sec in expandedSections) {
@@ -1388,6 +1450,7 @@ class WebSearchService {
 
       if (built != null) {
         questions.add(built);
+        usedStems.add(_normalizeStemKey(built.stem));
         final firstDetail = built.effectiveAnswerPoints.isNotEmpty
             ? built.effectiveAnswerPoints.first.detail
             : built.answerText;
@@ -1404,17 +1467,58 @@ class WebSearchService {
       }
     }
 
-    // 若知识点充足且还有题量余量（或已有 >= 4 张主观卡时穿插 1 道自测单选题），补充客观自测卡
-    if (conceptPairsForQuiz.length >= 4 && questions.length < safeTarget) {
-      final choiceCard = _buildSelfTestChoiceQuestion(
-        concepts: conceptPairsForQuiz,
-        index: questions.length,
-        id: 'web_rule_${nowMicros}_choice_${questions.length}',
-        chapter: chapter,
-        sourceUrl: cleanUrl,
-      );
-      if (choiceCard != null) {
-        questions.add(choiceCard);
+    // 若还有题量余量，均衡补充填空题、判断题、解答题、单选题
+    if (questions.length < safeTarget) {
+      final supplementalPool = <QuestionType>[
+        QuestionType.fillBlank,
+        QuestionType.trueFalse,
+        QuestionType.essay,
+        QuestionType.singleChoice,
+      ];
+      final cursors = <QuestionType, int>{};
+      var noProgressRounds = 0;
+      var typeCursor = 0;
+
+      while (questions.length < safeTarget &&
+          noProgressRounds < supplementalPool.length) {
+        final qType = supplementalPool[typeCursor % supplementalPool.length];
+        typeCursor++;
+        final attemptIdx = cursors[qType] ?? 0;
+        cursors[qType] = attemptIdx + 1;
+
+        Question? candidate;
+        if (qType == QuestionType.singleChoice &&
+            conceptPairsForQuiz.length >= 4 &&
+            attemptIdx == 0) {
+          candidate = _buildSelfTestChoiceQuestion(
+            concepts: conceptPairsForQuiz,
+            index: questions.length,
+            id: 'web_rule_${nowMicros}_choice_${questions.length}',
+            chapter: chapter,
+            sourceUrl: cleanUrl,
+          );
+        } else {
+          candidate = _buildTypedRuleQuestion(
+            type: qType,
+            attemptIndex: attemptIdx,
+            sections: expandedSections,
+            facts: facts,
+            normalizedText: normalized,
+            orderIndex: questions.length,
+            id: 'web_rule_${nowMicros}_${qType.name}_${questions.length}',
+            chapter: chapter,
+            sourceUrl: cleanUrl,
+            usedStems: usedStems,
+          );
+        }
+
+        if (candidate != null &&
+            usedStems.add(_normalizeStemKey(candidate.stem))) {
+          questions.add(candidate.copyWith(orderIndex: questions.length));
+          noProgressRounds = 0;
+        } else {
+          noProgressRounds++;
+        }
       }
     }
 
@@ -1452,7 +1556,1050 @@ class WebSearchService {
       );
     }
 
-    return questions.take(safeTarget).toList();
+    return [
+      for (var i = 0; i < questions.length && i < safeTarget; i++)
+        questions[i].copyWith(orderIndex: i),
+    ];
+  }
+
+  static List<QuestionType> _orderedQuestionTypes(Set<QuestionType> types) {
+    const canonicalOrder = [
+      QuestionType.singleChoice,
+      QuestionType.multipleChoice,
+      QuestionType.trueFalse,
+      QuestionType.fillBlank,
+      QuestionType.essay,
+      QuestionType.thinking,
+      QuestionType.shortAnswer,
+      QuestionType.termDefinition,
+    ];
+    return canonicalOrder.where(types.contains).toList(growable: false);
+  }
+
+  static List<Question> _buildTargetedRuleQuestions({
+    required List<_MaterialSection> sections,
+    required List<_MaterialFact> facts,
+    required String normalizedText,
+    required String chapter,
+    required String sourceUrl,
+    required int targetCount,
+    required Set<QuestionType> targetTypes,
+    required int nowMicros,
+  }) {
+    final orderedTypes = _orderedQuestionTypes(targetTypes);
+    if (orderedTypes.isEmpty) return const [];
+
+    final questions = <Question>[];
+    final usedStems = <String>{};
+    final cursors = <QuestionType, int>{};
+
+    var roundIndex = 0;
+    var consecutiveMisses = 0;
+    final maxAttempts = targetCount * orderedTypes.length * 3 + 12;
+
+    while (questions.length < targetCount &&
+        roundIndex < maxAttempts &&
+        consecutiveMisses < orderedTypes.length * 2) {
+      final qType = orderedTypes[roundIndex % orderedTypes.length];
+      roundIndex++;
+
+      final attempt = cursors[qType] ?? 0;
+      cursors[qType] = attempt + 1;
+
+      final built = _buildTypedRuleQuestion(
+        type: qType,
+        attemptIndex: attempt,
+        sections: sections,
+        facts: facts,
+        normalizedText: normalizedText,
+        orderIndex: questions.length,
+        id: 'web_rule_${nowMicros}_${qType.name}_${questions.length}',
+        chapter: chapter,
+        sourceUrl: sourceUrl,
+        usedStems: usedStems,
+      );
+
+      if (built != null && usedStems.add(_normalizeStemKey(built.stem))) {
+        questions.add(built.copyWith(orderIndex: questions.length));
+        consecutiveMisses = 0;
+      } else {
+        consecutiveMisses++;
+      }
+    }
+
+    // 兜底保障：确保用户选中的每种题型在额度允许范围内尽量至少产出 1 题
+    if (questions.isEmpty) {
+      final fallbackType = orderedTypes.first;
+      final fallback = _buildFallbackTypedQuestion(
+        type: fallbackType,
+        normalizedText: normalizedText,
+        chapter: chapter,
+        sourceUrl: sourceUrl,
+        id: 'web_rule_${nowMicros}_${fallbackType.name}_0',
+        orderIndex: 0,
+      );
+      questions.add(fallback);
+    }
+
+    return [
+      for (var i = 0; i < questions.length && i < targetCount; i++)
+        questions[i].copyWith(orderIndex: i),
+    ];
+  }
+
+  static List<_MaterialFact> _extractMaterialFacts(
+    List<_MaterialSection> sections, {
+    required String defaultChapter,
+    required String fallbackUrl,
+  }) {
+    final facts = <_MaterialFact>[];
+    final seenDetails = <String>{};
+
+    void addFact(_MaterialFact fact) {
+      final key = _normalizeStemKey('${fact.term}|${fact.detail}');
+      if (fact.detail.trim().length < 6 || !seenDetails.add(key)) return;
+      facts.add(fact);
+    }
+
+    final defRegex = RegExp(
+      r'^([^\n，。；：:]{2,22}?(?:[（\(][A-Za-z0-9\-/\s]{2,16}[）\)])?)\s*(是指|指的是|定义为|又称|简称|是一种|是一类|系指)(.+)$',
+      dotAll: true,
+    );
+
+    for (final sec in sections) {
+      final secHeading = _cleanHeadingLabel(sec.heading);
+      final secUrl =
+          sec.sectionSourceUrl.isNotEmpty ? sec.sectionSourceUrl : fallbackUrl;
+
+      for (final para in sec.bodyParagraphs) {
+        final lines = para
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+
+        for (final line in lines) {
+          if (_isBulletOrNumberedLine(line) || _hasColonKeyPoint(line)) {
+            final pt = _parseLineToAnswerPoint(line, index: facts.length + 1);
+            if (pt.title.length >= 2 &&
+                pt.title.length <= 24 &&
+                pt.detail.length >= 6) {
+              addFact(
+                _MaterialFact(
+                  term: pt.title,
+                  detail: pt.detail,
+                  fullSentence: '${pt.title}：${pt.detail}',
+                  sectionHeading:
+                      secHeading.isNotEmpty ? secHeading : defaultChapter,
+                  sourceUrl: secUrl,
+                  isDefinition: false,
+                  isBullet: true,
+                ),
+              );
+              continue;
+            }
+          }
+
+          for (final sent in _splitSentences(line)) {
+            final defMatch = defRegex.firstMatch(sent);
+            if (defMatch != null) {
+              final term = _cleanHeadingLabel(defMatch.group(1)!);
+              final connector = defMatch.group(2)!;
+              final rest = defMatch.group(3)!.trim();
+              if (term.length >= 2 && term.length <= 26 && rest.length >= 6) {
+                addFact(
+                  _MaterialFact(
+                    term: term,
+                    detail: '$connector$rest',
+                    fullSentence: sent,
+                    sectionHeading:
+                        secHeading.isNotEmpty ? secHeading : defaultChapter,
+                    sourceUrl: secUrl,
+                    isDefinition: true,
+                    isBullet: false,
+                  ),
+                );
+                continue;
+              }
+            }
+
+            if (sent.length >= 12) {
+              final keyTerm = _extractCandidateBlankTerm(
+                sent,
+                fallbackHeading: secHeading,
+              );
+              addFact(
+                _MaterialFact(
+                  term: keyTerm,
+                  detail: sent,
+                  fullSentence: sent,
+                  sectionHeading:
+                      secHeading.isNotEmpty ? secHeading : defaultChapter,
+                  sourceUrl: secUrl,
+                  isDefinition: false,
+                  isBullet: false,
+                ),
+              );
+            }
+          }
+        }
+      }
+    }
+
+    return facts;
+  }
+
+  static Question? _buildTypedRuleQuestion({
+    required QuestionType type,
+    required int attemptIndex,
+    required List<_MaterialSection> sections,
+    required List<_MaterialFact> facts,
+    required String normalizedText,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    switch (type) {
+      case QuestionType.fillBlank:
+        return _buildFillBlankCard(
+          facts: facts,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+      case QuestionType.trueFalse:
+        return _buildTrueFalseCard(
+          facts: facts,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+      case QuestionType.essay:
+        return _buildEssayCard(
+          sections: sections,
+          facts: facts,
+          normalizedText: normalizedText,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+      case QuestionType.singleChoice:
+        return _buildSingleChoiceFromFacts(
+          facts: facts,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+      case QuestionType.multipleChoice:
+        return _buildMultipleChoiceFromFacts(
+          facts: facts,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+      case QuestionType.thinking:
+      case QuestionType.shortAnswer:
+      case QuestionType.termDefinition:
+        return _buildSubjectiveCardWithExplicitType(
+          targetType: type,
+          sections: sections,
+          facts: facts,
+          attemptIndex: attemptIndex,
+          orderIndex: orderIndex,
+          id: id,
+          chapter: chapter,
+          sourceUrl: sourceUrl,
+          usedStems: usedStems,
+        );
+    }
+  }
+
+  static Question? _buildFillBlankCard({
+    required List<_MaterialFact> facts,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    if (facts.isEmpty) return null;
+
+    // 优先定义句与要点项，其次普通关键句
+    final prioritized = [
+      ...facts.where((f) => f.isDefinition),
+      ...facts.where((f) => f.isBullet && !f.isDefinition),
+      ...facts.where((f) => !f.isDefinition && !f.isBullet),
+    ];
+
+    for (var offset = attemptIndex; offset < prioritized.length; offset++) {
+      final fact = prioritized[offset];
+      final cardUrl =
+          fact.sourceUrl.isNotEmpty ? fact.sourceUrl : sourceUrl;
+      final cleanTerm = fact.term.trim();
+      if (cleanTerm.length < 2 || cleanTerm.length > 26) continue;
+
+      String stem;
+      final blanks = <String>[];
+
+      if (fact.isDefinition) {
+        final replaced = fact.fullSentence.replaceFirst(cleanTerm, '________');
+        if (replaced == fact.fullSentence) continue;
+        stem = replaced;
+        blanks.add(cleanTerm);
+      } else if (fact.isBullet) {
+        final ctxPrefix = fact.sectionHeading.isNotEmpty
+            ? '在「${fact.sectionHeading}」中，'
+            : '';
+        final cleanDetail = fact.detail.replaceFirst(RegExp(r'^[：:\s]+'), '');
+        stem = '${ctxPrefix}________的核心要点是：$cleanDetail';
+        blanks.add(cleanTerm);
+      } else {
+        final idx = fact.fullSentence.indexOf(cleanTerm);
+        if (idx >= 0) {
+          stem = fact.fullSentence.replaceFirst(cleanTerm, '________');
+          blanks.add(cleanTerm);
+        } else {
+          continue;
+        }
+      }
+
+      if (!stem.contains('________') || blanks.isEmpty) continue;
+      if (usedStems.contains(_normalizeStemKey(stem))) continue;
+
+      final answerSummary = blanks.length == 1
+          ? blanks.first
+          : [
+              for (var i = 0; i < blanks.length; i++)
+                '第 ${i + 1} 空：${blanks[i]}',
+            ].join('\n');
+
+      final blankPoints = [
+        for (var i = 0; i < blanks.length; i++)
+          AnswerPoint(title: '第 ${i + 1} 空', detail: blanks[i]),
+      ];
+
+      final explanationParts = <String>[
+        '原句依据：${fact.fullSentence}',
+        if (cardUrl.isNotEmpty) '资料来源：$cardUrl',
+      ];
+
+      return Question(
+        id: id,
+        deckId: '',
+        chapter: chapter,
+        orderIndex: orderIndex,
+        type: QuestionType.fillBlank,
+        stem: stem,
+        blankAnswers: blanks,
+        answerPoints: blankPoints,
+        answerText: answerSummary,
+        explanation: explanationParts.join(' ｜ '),
+        sourceUrl: cardUrl,
+      );
+    }
+
+    return null;
+  }
+
+  static Question? _buildTrueFalseCard({
+    required List<_MaterialFact> facts,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    if (facts.isEmpty) return null;
+
+    // 偶数次优先生成“正确”题，奇数次优先生成“错误”题，保证正误均衡
+    final preferFalse = attemptIndex.isOdd;
+
+    for (var offset = 0; offset < facts.length; offset++) {
+      final fact = facts[(attemptIndex + offset) % facts.length];
+      final cardUrl =
+          fact.sourceUrl.isNotEmpty ? fact.sourceUrl : sourceUrl;
+
+      String statement;
+      bool isTrueStatement;
+      String reason;
+
+      if (preferFalse) {
+        final mutated = _createFalseStatementFromFact(fact, allFacts: facts);
+        if (mutated != null) {
+          statement = mutated.statement;
+          isTrueStatement = false;
+          reason = mutated.reason;
+        } else {
+          statement = _formatTrueStatement(fact);
+          isTrueStatement = true;
+          reason = '该表述与原文知识点一致：${fact.fullSentence}';
+        }
+      } else {
+        statement = _formatTrueStatement(fact);
+        isTrueStatement = true;
+        reason = '该表述与原文知识点一致：${fact.fullSentence}';
+      }
+
+      final stem = '判断正误：$statement';
+      if (usedStems.contains(_normalizeStemKey(stem))) continue;
+
+      final correctLabel = isTrueStatement ? 'A' : 'B';
+      final explanationParts = <String>[
+        reason,
+        if (cardUrl.isNotEmpty) '资料来源：$cardUrl',
+      ];
+
+      return Question(
+        id: id,
+        deckId: '',
+        chapter: chapter,
+        orderIndex: orderIndex,
+        type: QuestionType.trueFalse,
+        stem: stem,
+        options: const [
+          QuestionOption(label: 'A', text: '正确'),
+          QuestionOption(label: 'B', text: '错误'),
+        ],
+        correctOptionLabels: [correctLabel],
+        answerText: isTrueStatement ? '正确答案：正确' : '正确答案：错误',
+        explanation: explanationParts.join(' ｜ '),
+        sourceUrl: cardUrl,
+      );
+    }
+
+    return null;
+  }
+
+  static String _formatTrueStatement(_MaterialFact fact) {
+    if (fact.isBullet) {
+      final prefix = fact.sectionHeading.isNotEmpty
+          ? '在「${fact.sectionHeading}」中，'
+          : '';
+      return '$prefix「${fact.term}」的核心内容为：${fact.detail}';
+    }
+    return fact.fullSentence;
+  }
+
+  static ({String statement, String reason})? _createFalseStatementFromFact(
+    _MaterialFact fact, {
+    required List<_MaterialFact> allFacts,
+  }) {
+    // 策略 1：同类概念张冠李戴（高质量考试干扰项）
+    if (fact.term.length >= 2) {
+      for (final other in allFacts) {
+        if (other.term != fact.term &&
+            other.term.length >= 2 &&
+            other.detail != fact.detail &&
+            other.detail.length >= 8) {
+          if (fact.isBullet && other.isBullet) {
+            final prefix = fact.sectionHeading.isNotEmpty
+                ? '在「${fact.sectionHeading}」中，'
+                : '';
+            return (
+              statement: '$prefix「${fact.term}」的核心内容为：${other.detail}',
+              reason:
+                  '该说法错误。所述内容实际对应「${other.term}」；而「${fact.term}」的正确表述为：${fact.detail}',
+            );
+          }
+          if (fact.isDefinition) {
+            final swapped = fact.fullSentence.replaceFirst(fact.term, other.term);
+            if (swapped != fact.fullSentence) {
+              return (
+                statement: swapped,
+                reason:
+                    '该说法错误。该定义对应的概念应为「${fact.term}」，而非「${other.term}」。',
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 策略 2：精准谓词反义改写（如 必须->无需、升高->降低）
+    const flipPairs = <(String, String)>[
+      ('必须', '无需'),
+      ('需要', '不需要'),
+      ('升高', '降低'),
+      ('提高', '降低'),
+      ('增加', '减少'),
+      ('增大', '减小'),
+      ('最高', '最低'),
+      ('最严重', '最轻微'),
+      ('无相对位移', '必须依靠剧烈对流'),
+      ('无需介质', '必须依赖固体介质'),
+      ('不能', '完全可以'),
+      ('不得', '可以随意'),
+      ('包括', '不包括'),
+      ('属于', '不属于'),
+      ('能够', '无法'),
+      ('显著减少', '大幅增加'),
+      ('减少', '显著增加'),
+    ];
+
+    final base = _formatTrueStatement(fact);
+    for (final (from, to) in flipPairs) {
+      if (base.contains(from)) {
+        final flipped = base.replaceFirst(from, to);
+        return (
+          statement: flipped,
+          reason: '该说法错误。原文明确为“$from”而非“$to”，正确依据：${fact.fullSentence}',
+        );
+      }
+    }
+
+    return null;
+  }
+
+  static Question? _buildEssayCard({
+    required List<_MaterialSection> sections,
+    required List<_MaterialFact> facts,
+    required String normalizedText,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    // 优先选择包含多要点/多段落的章节转化为分步解答题
+    final sortedSections = [...sections]..sort((a, b) {
+        final aScore = a.bodyParagraphs.length;
+        final bScore = b.bodyParagraphs.length;
+        return bScore.compareTo(aScore);
+      });
+
+    for (var offset = 0; offset < sortedSections.length; offset++) {
+      final sec = sortedSections[(attemptIndex + offset) % sortedSections.length];
+      final heading = _cleanHeadingLabel(sec.heading);
+      final topic = heading.isNotEmpty ? heading : chapter;
+      final cardUrl =
+          sec.sectionSourceUrl.isNotEmpty ? sec.sectionSourceUrl : sourceUrl;
+
+      final stepPoints = _extractEssayStepsFromSection(sec);
+      if (stepPoints.isEmpty) continue;
+
+      final stemTemplates = [
+        '【综合解答】结合「$topic」的相关知识，请分步骤系统阐述其核心原理与关键要点。',
+        '【分析解答】围绕「$topic」，按逻辑步骤拆解其关键机制、重点内容及实践应用。',
+        '【论述解答】请系统梳理「$topic」的知识框架，并分步骤说明各核心环节。',
+      ];
+      final stem = stemTemplates[(attemptIndex + offset) % stemTemplates.length];
+      if (usedStems.contains(_normalizeStemKey(stem))) continue;
+
+      final answerText =
+          stepPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n');
+      final explanationParts = <String>[
+        '解题思路：共分 ${stepPoints.length} 步作答（${stepPoints.map((p) => p.title).join(' → ')}）',
+        if (cardUrl.isNotEmpty) '资料来源：$cardUrl',
+      ];
+
+      return Question(
+        id: id,
+        deckId: '',
+        chapter: chapter,
+        orderIndex: orderIndex,
+        type: QuestionType.essay,
+        stem: stem,
+        answerPoints: stepPoints,
+        answerText: answerText,
+        explanation: explanationParts.join(' ｜ '),
+        sourceUrl: cardUrl,
+      );
+    }
+
+    // 若章节均已使用，基于全局知识点聚合生成综合分步解答题
+    if (facts.length >= 2) {
+      final stepPoints = <AnswerPoint>[];
+      final start = (attemptIndex * 2) % facts.length;
+      for (var i = 0; i < 3 && i < facts.length; i++) {
+        final f = facts[(start + i) % facts.length];
+        stepPoints.add(
+          AnswerPoint(
+            title: '步骤 ${i + 1}：${f.term}',
+            detail: f.detail,
+          ),
+        );
+      }
+      final stem = '【专题综合解答 ${attemptIndex + 1}】请结合「$chapter」的核心资料，分步骤系统分析相关知识点。';
+      if (!usedStems.contains(_normalizeStemKey(stem))) {
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.essay,
+          stem: stem,
+          answerPoints: stepPoints,
+          answerText:
+              stepPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n'),
+          explanation: sourceUrl.isNotEmpty
+              ? '解题思路：按步骤逐点展开 ｜ 资料来源：$sourceUrl'
+              : '解题思路：按步骤逐点展开并结合核心概念作答',
+          sourceUrl: sourceUrl,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  static List<AnswerPoint> _extractEssayStepsFromSection(_MaterialSection sec) {
+    final fullBody = sec.bodyParagraphs.join('\n').trim();
+    if (fullBody.isEmpty) return const [];
+
+    final rawPoints = <AnswerPoint>[];
+    final bulletLines = <String>[];
+    for (final p in sec.bodyParagraphs) {
+      for (final l in p.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty)) {
+        if (_isBulletOrNumberedLine(l) || _hasColonKeyPoint(l)) {
+          bulletLines.add(l);
+        }
+      }
+    }
+
+    if (bulletLines.length >= 2) {
+      for (var i = 0; i < bulletLines.length && i < 5; i++) {
+        final pt = _parseLineToAnswerPoint(bulletLines[i], index: i + 1);
+        rawPoints.add(
+          AnswerPoint(
+            title: '步骤 ${i + 1}：${pt.title}',
+            detail: pt.detail,
+          ),
+        );
+      }
+    } else {
+      final sentences = _splitSentences(fullBody);
+      for (var i = 0; i < sentences.length && i < 4; i++) {
+        final subTitle = _extractPointTitle(sentences[i], index: i + 1);
+        rawPoints.add(
+          AnswerPoint(
+            title: '步骤 ${i + 1}：$subTitle',
+            detail: sentences[i],
+          ),
+        );
+      }
+    }
+
+    if (rawPoints.length == 1) {
+      // 单句资料也补充第二步总结，确保解答题具备分步结构
+      rawPoints.add(
+        AnswerPoint(
+          title: '步骤 2：要点归纳与应用',
+          detail: '围绕「${_cleanHeadingLabel(sec.heading)}」紧扣上述核心机理与边界条件，在答题时结合具体场景给出明确结论。',
+        ),
+      );
+    }
+
+    return rawPoints;
+  }
+
+  static Question? _buildSingleChoiceFromFacts({
+    required List<_MaterialFact> facts,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    final namedFacts = facts
+        .where((f) => f.term.length >= 2 && f.term.length <= 24 && f.detail.length >= 8)
+        .toList();
+    if (namedFacts.isEmpty) return null;
+
+    const fallbackDistractors = [
+      '仅适用于理想静态条件下且无需考虑能量或物质传递的假设过程',
+      '与该核心概念机理完全相反、在实际应用中通常应避免的做法',
+      '仅涉及常规表面现象而不影响核心性能与安全边界的次要因素',
+    ];
+
+    for (var offset = 0; offset < namedFacts.length; offset++) {
+      final targetIdx = (attemptIndex + offset) % namedFacts.length;
+      final target = namedFacts[targetIdx];
+      final stem = '根据所学资料，下列哪项准确描述了「${target.term}」的核心内容？';
+      if (usedStems.contains(_normalizeStemKey(stem))) continue;
+
+      final distractors = <String>[];
+      final distractorTerms = <String>[];
+      for (var i = 0; i < namedFacts.length && distractors.length < 3; i++) {
+        if (i == targetIdx) continue;
+        final candidate = namedFacts[i];
+        final summary = _summarizeSnippet(candidate.detail, maxChars: 68);
+        if (summary != _summarizeSnippet(target.detail, maxChars: 68) &&
+            !distractors.contains(summary)) {
+          distractors.add(summary);
+          distractorTerms.add(candidate.term);
+        }
+      }
+
+      var fbIdx = 0;
+      while (distractors.length < 3 && fbIdx < fallbackDistractors.length) {
+        distractors.add(fallbackDistractors[fbIdx++]);
+      }
+
+      final labels = ['A', 'B', 'C', 'D'];
+      final correctSlot = (orderIndex + attemptIndex) % 4;
+      final options = <QuestionOption>[];
+      var dIdx = 0;
+      final targetSummary = _summarizeSnippet(target.detail, maxChars: 68);
+
+      for (var slot = 0; slot < 4; slot++) {
+        if (slot == correctSlot) {
+          options.add(QuestionOption(label: labels[slot], text: targetSummary));
+        } else {
+          options.add(
+            QuestionOption(label: labels[slot], text: distractors[dIdx++]),
+          );
+        }
+      }
+
+      final correctLabel = labels[correctSlot];
+      final cardUrl =
+          target.sourceUrl.isNotEmpty ? target.sourceUrl : sourceUrl;
+      final explanationParts = <String>[
+        if (distractorTerms.isNotEmpty)
+          '其余干扰项分别对应：${distractorTerms.map((t) => '「$t」').join('、')}',
+        if (cardUrl.isNotEmpty) '资料来源：$cardUrl',
+      ];
+
+      return Question(
+        id: id,
+        deckId: '',
+        chapter: chapter,
+        orderIndex: orderIndex,
+        type: QuestionType.singleChoice,
+        stem: stem,
+        options: options,
+        correctOptionLabels: [correctLabel],
+        answerText: '正确答案：$correctLabel',
+        explanation: explanationParts.join(' ｜ '),
+        sourceUrl: cardUrl,
+      );
+    }
+
+    return null;
+  }
+
+  static Question? _buildMultipleChoiceFromFacts({
+    required List<_MaterialFact> facts,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    if (facts.length < 2) return null;
+
+    final first = facts[attemptIndex % facts.length];
+    final second = facts[(attemptIndex + 1) % facts.length];
+    final topic = first.sectionHeading.isNotEmpty ? first.sectionHeading : chapter;
+    final stem = '关于「$topic」，下列哪些表述是正确的？（多选）';
+    if (usedStems.contains(_normalizeStemKey(stem))) return null;
+
+    final trueOpt1 = _summarizeSnippet(_formatTrueStatement(first), maxChars: 68);
+    final trueOpt2 = _summarizeSnippet(_formatTrueStatement(second), maxChars: 68);
+    final false1 = _createFalseStatementFromFact(first, allFacts: facts)?.statement ??
+        '该知识点在任何条件下均无需遵循基本机理与规范要求。';
+    final false2 = _createFalseStatementFromFact(second, allFacts: facts)?.statement ??
+        '上述核心要素彼此完全孤立，实际分析时可全部忽略。';
+
+    final options = [
+      QuestionOption(label: 'A', text: trueOpt1),
+      QuestionOption(label: 'B', text: _summarizeSnippet(false1, maxChars: 68)),
+      QuestionOption(label: 'C', text: trueOpt2),
+      QuestionOption(label: 'D', text: _summarizeSnippet(false2, maxChars: 68)),
+    ];
+    final cardUrl = first.sourceUrl.isNotEmpty ? first.sourceUrl : sourceUrl;
+
+    return Question(
+      id: id,
+      deckId: '',
+      chapter: chapter,
+      orderIndex: orderIndex,
+      type: QuestionType.multipleChoice,
+      stem: stem,
+      options: options,
+      correctOptionLabels: const ['A', 'C'],
+      answerText: '正确答案：A、C',
+      explanation: cardUrl.isNotEmpty
+          ? 'A、C 与原文表述一致，B、D 存在概念或条件偏差 ｜ 资料来源：$cardUrl'
+          : 'A、C 与原文表述一致，B、D 存在概念或条件偏差',
+      sourceUrl: cardUrl,
+    );
+  }
+
+  static Question? _buildSubjectiveCardWithExplicitType({
+    required QuestionType targetType,
+    required List<_MaterialSection> sections,
+    required List<_MaterialFact> facts,
+    required int attemptIndex,
+    required int orderIndex,
+    required String id,
+    required String chapter,
+    required String sourceUrl,
+    required Set<String> usedStems,
+  }) {
+    for (var offset = 0; offset < sections.length; offset++) {
+      final sec = sections[(attemptIndex + offset) % sections.length];
+      final cardUrl =
+          sec.sectionSourceUrl.isNotEmpty ? sec.sectionSourceUrl : sourceUrl;
+      final base = _buildSubjectiveCardFromSection(
+        sec,
+        index: orderIndex,
+        idPrefix: id,
+        chapter: chapter,
+        sourceUrl: cardUrl,
+      );
+      if (base == null) continue;
+
+      final heading = _cleanHeadingLabel(sec.heading);
+      String stem;
+      if (targetType == QuestionType.termDefinition) {
+        stem = heading.isNotEmpty ? heading : base.stem;
+      } else if (targetType == QuestionType.thinking) {
+        stem = heading.endsWith('？') || heading.endsWith('?')
+            ? heading
+            : '请结合所学资料思考分析：「${heading.isNotEmpty ? heading : chapter}」包含哪些核心要点与内在关联？';
+      } else {
+        stem = _composeNaturalQuestionStem(heading, chapter: chapter);
+      }
+
+      if (usedStems.contains(_normalizeStemKey(stem))) continue;
+
+      return base.copyWith(
+        id: id,
+        orderIndex: orderIndex,
+        type: targetType,
+        stem: stem,
+      );
+    }
+
+    // 若章节已遍历完，对名词解释可从定义型/要点型事实补充
+    if (targetType == QuestionType.termDefinition && facts.isNotEmpty) {
+      for (var offset = 0; offset < facts.length; offset++) {
+        final f = facts[(attemptIndex + offset) % facts.length];
+        if (f.term.length < 2 || usedStems.contains(_normalizeStemKey(f.term))) {
+          continue;
+        }
+        final cardUrl = f.sourceUrl.isNotEmpty ? f.sourceUrl : sourceUrl;
+        final pts = [AnswerPoint(title: '核心释义', detail: f.fullSentence)];
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.termDefinition,
+          stem: f.term,
+          answerPoints: pts,
+          answerText: '核心释义\n${f.fullSentence}',
+          explanation: cardUrl.isNotEmpty ? '资料来源：$cardUrl' : '由网络资料提炼',
+          sourceUrl: cardUrl,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  static Question _buildFallbackTypedQuestion({
+    required QuestionType type,
+    required String normalizedText,
+    required String chapter,
+    required String sourceUrl,
+    required String id,
+    required int orderIndex,
+  }) {
+    final sentences = _splitSentences(normalizedText);
+    final firstSentence = sentences.first;
+
+    switch (type) {
+      case QuestionType.fillBlank:
+        final term = _extractCandidateBlankTerm(
+          firstSentence,
+          fallbackHeading: chapter,
+        );
+        final stem = firstSentence.contains(term)
+            ? firstSentence.replaceFirst(term, '________')
+            : '关于「________」，其核心表述为：$firstSentence';
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.fillBlank,
+          stem: stem,
+          blankAnswers: [term],
+          answerPoints: [AnswerPoint(title: '第 1 空', detail: term)],
+          answerText: term,
+          explanation: sourceUrl.isNotEmpty
+              ? '原句依据：$firstSentence ｜ 资料来源：$sourceUrl'
+              : '原句依据：$firstSentence',
+          sourceUrl: sourceUrl,
+        );
+      case QuestionType.trueFalse:
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.trueFalse,
+          stem: '判断正误：$firstSentence',
+          options: const [
+            QuestionOption(label: 'A', text: '正确'),
+            QuestionOption(label: 'B', text: '错误'),
+          ],
+          correctOptionLabels: const ['A'],
+          answerText: '正确答案：正确',
+          explanation: sourceUrl.isNotEmpty
+              ? '该表述与原文一致 ｜ 资料来源：$sourceUrl'
+              : '该表述与原文一致',
+          sourceUrl: sourceUrl,
+        );
+      case QuestionType.essay:
+        final steps = <AnswerPoint>[
+          for (var i = 0; i < sentences.length && i < 4; i++)
+            AnswerPoint(
+              title: '步骤 ${i + 1}：${_extractPointTitle(sentences[i], index: i + 1)}',
+              detail: sentences[i],
+            ),
+        ];
+        if (steps.length == 1) {
+          steps.add(
+            AnswerPoint(
+              title: '步骤 2：总结归纳',
+              detail: '结合「$chapter」的核心概念与适用条件给出完整结论。',
+            ),
+          );
+        }
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.essay,
+          stem: '【综合解答】请结合「$chapter」的相关资料，分步骤阐述其核心内容。',
+          answerPoints: steps,
+          answerText: steps.map((p) => '${p.title}\n${p.detail}').join('\n\n'),
+          explanation: sourceUrl.isNotEmpty ? '资料来源：$sourceUrl' : '由网络资料分步提炼',
+          sourceUrl: sourceUrl,
+        );
+      case QuestionType.singleChoice:
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: QuestionType.singleChoice,
+          stem: '根据所学资料，下列哪项准确描述了「$chapter」的核心内容？',
+          options: [
+            QuestionOption(
+              label: 'A',
+              text: _summarizeSnippet(firstSentence, maxChars: 68),
+            ),
+            const QuestionOption(
+              label: 'B',
+              text: '与该专题核心机理完全相反的常规做法',
+            ),
+            const QuestionOption(
+              label: 'C',
+              text: '在任何场景下均可完全忽略该核心条件',
+            ),
+            const QuestionOption(
+              label: 'D',
+              text: '仅属于无关的外部附带现象，不涉及本质规律',
+            ),
+          ],
+          correctOptionLabels: const ['A'],
+          answerText: '正确答案：A',
+          explanation: sourceUrl.isNotEmpty ? '资料来源：$sourceUrl' : '依据原文核心内容判断',
+          sourceUrl: sourceUrl,
+        );
+      default:
+        final pts = [
+          for (var i = 0; i < sentences.length && i < 4; i++)
+            AnswerPoint(
+              title: _extractPointTitle(sentences[i], index: i + 1),
+              detail: sentences[i],
+            ),
+        ];
+        return Question(
+          id: id,
+          deckId: '',
+          chapter: chapter,
+          orderIndex: orderIndex,
+          type: type,
+          stem: type == QuestionType.termDefinition
+              ? chapter
+              : '简述关于「$chapter」的核心内容与记忆要点。',
+          answerPoints: pts,
+          answerText: pts.map((p) => '${p.title}\n${p.detail}').join('\n\n'),
+          explanation: sourceUrl.isNotEmpty ? '资料来源：$sourceUrl' : '由网络资料提炼',
+          sourceUrl: sourceUrl,
+        );
+    }
+  }
+
+  static String _extractCandidateBlankTerm(
+    String sentence, {
+    required String fallbackHeading,
+  }) {
+    final s = sentence.trim();
+    // 1. 优先提取引号/书名号内的关键术语
+    final quoteMatch = RegExp(r'[“「《]([^”」》]{2,16})[”」》]').firstMatch(s);
+    if (quoteMatch != null) return quoteMatch.group(1)!.trim();
+
+    // 2. 提取带括号缩写的专业术语（如 最大合成反应温度（MTSR））
+    final acronymTerm =
+        RegExp(r'([\u4e00-\u9fff]{2,12}[（\(][A-Za-z0-9\-/]{2,12}[）\)])')
+            .firstMatch(s);
+    if (acronymTerm != null) return acronymTerm.group(1)!.trim();
+
+    // 3. 提取主语核心词（位于 是/指/能/可/通过/用于/包括/主要 之前）
+    final subjectMatch = RegExp(
+      r'^([^，,。；;：:\s]{2,14}?)(?:是指|指的是|是一|能够|可以|通过|用于|包括|主要|属于|具有|需要|必须)',
+    ).firstMatch(s);
+    if (subjectMatch != null) {
+      final candidate = subjectMatch.group(1)!.trim();
+      if (candidate.length >= 2) return candidate;
+    }
+
+    // 4. 提取首短语或回退至章节标题
+    final firstClause = s.split(RegExp(r'[，,。；;：:]')).first.trim();
+    if (firstClause.length >= 2 && firstClause.length <= 12) {
+      return firstClause;
+    }
+    if (fallbackHeading.trim().length >= 2 &&
+        fallbackHeading.trim().length <= 16) {
+      return fallbackHeading.trim();
+    }
+    return firstClause.length > 8 ? firstClause.substring(0, 8) : firstClause;
+  }
+
+  static String _normalizeStemKey(String raw) {
+    return raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\s，,。\.？?！!：:；;“”"‘’「」【】\(\)（）]'), '');
   }
 
   static List<_MaterialSection> _splitIntoKnowledgeSections(
@@ -1873,10 +3020,13 @@ class WebSearchService {
     throw Exception('未能解析 AI 接口返回内容');
   }
 
-  static List<Question> _parseAiQuestionsJson(
+  /// 解析大模型返回的题目 JSON（支持 fillBlank 的 `blankAnswers`/`blanks`、
+  /// trueFalse 默认选项补全、essay 分步 `answerPoints` 以及 `targetTypes` 强过滤）
+  static List<Question> parseAiQuestionsJson(
     String rawText, {
     required String chapterName,
     required String sourceUrl,
+    Set<QuestionType>? targetTypes,
   }) {
     var cleaned = rawText.trim();
     cleaned = cleaned
@@ -1915,11 +3065,69 @@ class WebSearchService {
 
     for (final item in rawList.whereType<Map>()) {
       final map = Map<String, dynamic>.from(item);
-      final stem = (map['stem'] ?? '').toString().trim();
+      var stem = (map['stem'] ?? '').toString().trim();
       if (stem.isEmpty) continue;
 
-      final q = Question.fromJson({
+      final qType = QuestionType.fromString((map['type'] ?? 'thinking').toString());
+      if (targetTypes != null &&
+          targetTypes.isNotEmpty &&
+          !targetTypes.contains(qType)) {
+        continue;
+      }
+
+      // 兼容提取 blankAnswers / blanks / blank_answers
+      final rawBlankField =
+          map['blankAnswers'] ?? map['blanks'] ?? map['blank_answers'];
+      final extractedBlanks = <String>[];
+      if (rawBlankField is List) {
+        for (final entry in rawBlankField) {
+          final v = entry.toString().trim();
+          if (v.isNotEmpty) extractedBlanks.add(v);
+        }
+      } else if (rawBlankField is String && rawBlankField.trim().isNotEmpty) {
+        extractedBlanks.addAll(
+          Question.parseBlankAnswersFromText(rawBlankField),
+        );
+      }
+
+      // 兼容解答题 steps 字段转为 answerPoints
+      var rawAnswerPoints = map['answerPoints'];
+      if ((rawAnswerPoints == null ||
+              (rawAnswerPoints is List && rawAnswerPoints.isEmpty)) &&
+          map['steps'] is List) {
+        final stepsList = map['steps'] as List;
+        final converted = <Map<String, String>>[];
+        for (var sIdx = 0; sIdx < stepsList.length; sIdx++) {
+          final s = stepsList[sIdx];
+          if (s is Map) {
+            converted.add({
+              'title': (s['title'] ?? '步骤 ${sIdx + 1}').toString(),
+              'detail': (s['detail'] ?? s['content'] ?? '').toString(),
+            });
+          } else {
+            final text = s.toString().trim();
+            if (text.isNotEmpty) {
+              converted.add({
+                'title': '步骤 ${sIdx + 1}',
+                'detail': text,
+              });
+            }
+          }
+        }
+        rawAnswerPoints = converted;
+      }
+
+      if (qType == QuestionType.fillBlank &&
+          !Question.blankPlaceholderPattern.hasMatch(stem)) {
+        stem = '$stem（________）';
+      }
+
+      var q = Question.fromJson({
         ...map,
+        'type': qType.name,
+        'stem': stem,
+        'blankAnswers': extractedBlanks,
+        if (rawAnswerPoints != null) 'answerPoints': rawAnswerPoints,
         'id': 'web_ai_${nowMicros}_$idx',
         'deckId': '',
         'chapter': chapterName,
@@ -1929,13 +3137,47 @@ class WebSearchService {
             : sourceUrl,
       });
 
+      // 补全填空题 blankAnswers
+      if (q.type == QuestionType.fillBlank && q.blankAnswers.isEmpty) {
+        final fallbackBlanks = q.effectiveBlankAnswers;
+        if (fallbackBlanks.isNotEmpty) {
+          q = q.copyWith(blankAnswers: fallbackBlanks);
+        }
+      }
+
+      // 补全判断题默认 A/B 选项与正确标签
+      if (q.type == QuestionType.trueFalse) {
+        final opts = q.effectiveOptions;
+        var correctLabels = q.correctOptionLabels;
+        if (correctLabels.isEmpty) {
+          final tfVal = q.trueFalseCorrectValue ??
+              (map['isTrue'] is bool ? map['isTrue'] as bool : null);
+          if (tfVal != null) {
+            correctLabels = [tfVal ? 'A' : 'B'];
+          }
+        }
+        q = q.copyWith(options: opts, correctOptionLabels: correctLabels);
+      }
+
+      // 补全解答题分步要点
+      if (q.type == QuestionType.essay && q.answerPoints.isEmpty) {
+        final parsedPts = q.effectiveAnswerPoints;
+        if (parsedPts.isNotEmpty) {
+          q = q.copyWith(answerPoints: parsedPts);
+        }
+      }
+
       final syncedAnswerText = q.answerText.trim().isNotEmpty
           ? q.answerText.trim()
-          : (q.answerPoints.isNotEmpty
-              ? q.answerPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n')
-              : (q.correctOptionLabels.isNotEmpty
-                  ? '正确答案：${q.correctOptionLabels.join('、')}'
-                  : ''));
+          : (q.type == QuestionType.fillBlank && q.effectiveBlankAnswers.isNotEmpty
+              ? q.displayAnswerSummary
+              : (q.answerPoints.isNotEmpty
+                  ? q.answerPoints
+                      .map((p) => '${p.title}\n${p.detail}')
+                      .join('\n\n')
+                  : (q.correctOptionLabels.isNotEmpty
+                      ? '正确答案：${q.correctOptionLabels.join('、')}'
+                      : '')));
 
       questions.add(q.copyWith(answerText: syncedAnswerText));
       idx++;
@@ -2027,6 +3269,26 @@ class _MaterialSection {
     required this.heading,
     required this.bodyParagraphs,
     this.sectionSourceUrl = '',
+  });
+}
+
+class _MaterialFact {
+  final String term;
+  final String detail;
+  final String fullSentence;
+  final String sectionHeading;
+  final String sourceUrl;
+  final bool isDefinition;
+  final bool isBullet;
+
+  const _MaterialFact({
+    required this.term,
+    required this.detail,
+    required this.fullSentence,
+    required this.sectionHeading,
+    this.sourceUrl = '',
+    this.isDefinition = false,
+    this.isBullet = false,
   });
 }
 

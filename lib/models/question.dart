@@ -5,6 +5,7 @@ enum QuestionType {
   multipleChoice('多选题'),
   trueFalse('判断题'),
   fillBlank('填空题'),
+  essay('解答题'),
   shortAnswer('简答题'),
   thinking('思考题'),
   termDefinition('名词解释');
@@ -12,10 +13,21 @@ enum QuestionType {
   final String label;
   const QuestionType(this.label);
 
+  bool get isChoice =>
+      this == QuestionType.singleChoice || this == QuestionType.multipleChoice;
+
   bool get isObjective =>
       this == QuestionType.singleChoice ||
       this == QuestionType.multipleChoice ||
       this == QuestionType.trueFalse;
+
+  bool get isFillBlank => this == QuestionType.fillBlank;
+
+  bool get isEssayLike =>
+      this == QuestionType.essay ||
+      this == QuestionType.shortAnswer ||
+      this == QuestionType.thinking ||
+      this == QuestionType.termDefinition;
 
   static QuestionType fromString(String raw) {
     final s = raw.trim().toLowerCase();
@@ -24,17 +36,49 @@ enum QuestionType {
         return t;
       }
     }
-    if (s.contains('单选') || s == 'single') return QuestionType.singleChoice;
-    if (s.contains('多选') || s == 'multi' || s == 'multiple') {
+    if (s.contains('单选') || s == 'single' || s == 'singlechoice') {
+      return QuestionType.singleChoice;
+    }
+    if (s.contains('多选') ||
+        s.contains('不定项') ||
+        s == 'multi' ||
+        s == 'multiple' ||
+        s == 'multiplechoice') {
       return QuestionType.multipleChoice;
     }
-    if (s.contains('判断') || s.contains('是非') || s == 'tf' || s == 'bool') {
+    if (s.contains('判断') ||
+        s.contains('是非') ||
+        s == 'tf' ||
+        s == 'bool' ||
+        s == 'boolean' ||
+        s == 'judge' ||
+        s == 'truefalse') {
       return QuestionType.trueFalse;
     }
-    if (s.contains('填空') || s == 'fill') return QuestionType.fillBlank;
-    if (s.contains('名词') || s == 'term') return QuestionType.termDefinition;
+    if (s.contains('填空') ||
+        s == 'fill' ||
+        s == 'blank' ||
+        s == 'cloze' ||
+        s == 'fillblank') {
+      return QuestionType.fillBlank;
+    }
+    if (s.contains('解答') ||
+        s.contains('计算') ||
+        s.contains('案例') ||
+        s.contains('综合') ||
+        s.contains('分析题') ||
+        s.contains('论述') ||
+        s == 'essay' ||
+        s == 'solution' ||
+        s == 'calculation' ||
+        s == 'longanswer') {
+      return QuestionType.essay;
+    }
+    if (s.contains('名词') || s == 'term' || s == 'termdefinition') {
+      return QuestionType.termDefinition;
+    }
     if (s.contains('思考') || s == 'thinking') return QuestionType.thinking;
-    if (s.contains('简答') || s.contains('问答') || s.contains('论述')) {
+    if (s.contains('简答') || s.contains('问答') || s == 'shortanswer') {
       return QuestionType.shortAnswer;
     }
     return QuestionType.thinking;
@@ -99,6 +143,10 @@ class QuestionOption {
 }
 
 class Question {
+  static final RegExp blankPlaceholderPattern = RegExp(
+    r'_{2,}|＿{2,}|（\s{1,}）|\(\s{1,}\)|【\s{1,}】|\[\s{1,}\]',
+  );
+
   final String id;
   final String deckId;
   final String chapter;
@@ -107,6 +155,7 @@ class Question {
   final String stem;
   final List<QuestionOption> options;
   final List<String> correctOptionLabels;
+  final List<String> blankAnswers;
   final String answerText;
   final List<AnswerPoint> answerPoints;
   final String explanation;
@@ -128,6 +177,7 @@ class Question {
     required this.stem,
     this.options = const [],
     this.correctOptionLabels = const [],
+    this.blankAnswers = const [],
     this.answerText = '',
     this.answerPoints = const [],
     this.explanation = '',
@@ -146,6 +196,228 @@ class Question {
   List<AnswerPoint> get effectiveAnswerPoints {
     if (answerPoints.isNotEmpty) return answerPoints;
     return parsePointsFromText(answerText);
+  }
+
+  /// Resolves per-blank standard answers for [QuestionType.fillBlank].
+  /// Each entry may contain synonym alternatives separated by `|` or `/`
+  /// (e.g. `引导词|Guide Words`).
+  List<String> get effectiveBlankAnswers {
+    if (blankAnswers.isNotEmpty) {
+      return blankAnswers
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(growable: false);
+    }
+    if (type != QuestionType.fillBlank) return const [];
+    return parseBlankAnswersFromText(answerText, answerPoints: answerPoints);
+  }
+
+  /// Number of interactive blank input slots for [QuestionType.fillBlank].
+  int get blankSlotCount {
+    final placeholderCount = blankPlaceholderPattern.allMatches(stem).length;
+    final answerCount = effectiveBlankAnswers.length;
+    final raw = placeholderCount > answerCount ? placeholderCount : answerCount;
+    return raw.clamp(1, 12);
+  }
+
+  static List<String> parseBlankAnswersFromText(
+    String rawText, {
+    List<AnswerPoint> answerPoints = const [],
+  }) {
+    var source = rawText.trim();
+    if (source.isEmpty && answerPoints.isNotEmpty) {
+      final first = answerPoints.first;
+      if (first.title.contains('填空') || first.title.contains('答案')) {
+        source = first.detail.trim();
+      } else {
+        return answerPoints
+            .map((p) => p.detail.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false);
+      }
+    }
+    if (source.isEmpty) return const [];
+
+    source = source
+        .replaceFirst(RegExp(r'^(?:参考答案|标准答案|正确答案|标准填空答案|答案)\s*[：:]\s*'), '')
+        .trim();
+
+    // Check explicit numbered / multi-line blanks: `第1空：...` / `1. ...` / `① ...`
+    final lines = source
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.length >= 2) {
+      final extracted = <String>[];
+      for (final line in lines) {
+        final cleaned = line
+            .replaceFirst(
+              RegExp(
+                r'^(?:第\s*\d+\s*空|空\s*\d+|\d+[\.\、\)]|\(\d+\)|（\d+）|[①②③④⑤⑥⑦⑧⑨⑩]|[\-\*•])\s*[：:]?\s*',
+              ),
+              '',
+            )
+            .trim();
+        if (cleaned.isNotEmpty) extracted.add(cleaned);
+      }
+      if (extracted.isNotEmpty) return extracted;
+    }
+
+    // Semicolon-separated multi-blank line: `引导词；工艺参数`
+    if (source.contains('；') || source.contains(';')) {
+      final parts = source
+          .split(RegExp(r'[；;]'))
+          .map(
+            (p) => p
+                .replaceFirst(
+                  RegExp(
+                    r'^(?:第\s*\d+\s*空|空\s*\d+|\d+[\.\、\)]|\(\d+\)|（\d+）|[①②③④⑤⑥⑦⑧⑨⑩])\s*[：:]?\s*',
+                  ),
+                  '',
+                )
+                .trim(),
+          )
+          .where((p) => p.isNotEmpty)
+          .toList();
+      if (parts.length >= 2) return parts;
+    }
+
+    // Single blank answer
+    final single = source
+        .replaceFirst(RegExp(r'^(?:第\s*1\s*空|空\s*1)\s*[：:]\s*'), '')
+        .trim();
+    return single.isEmpty ? const [] : [single];
+  }
+
+  static String _normalizeBlankToken(String raw) {
+    final buf = StringBuffer();
+    for (final rune in raw.trim().toLowerCase().runes) {
+      // Full-width ASCII (FF01..FF5E) -> half-width (0021..007E)
+      if (rune >= 0xFF01 && rune <= 0xFF5E) {
+        buf.writeCharCode(rune - 0xFEE0);
+      } else if (rune == 0x3000) {
+        buf.write(' ');
+      } else {
+        buf.writeCharCode(rune);
+      }
+    }
+    return buf
+        .toString()
+        .replaceAll(RegExp(r'[\s，,。\.、；;：:“”"‘’`]+'), '')
+        .trim();
+  }
+
+  /// Expands a single blank standard answer into accepted variants,
+  /// e.g. `引导词（Guide Words）` accepts `引导词`, `Guide Words`, and full form;
+  /// `导热系数|热导率` accepts either synonym.
+  static Set<String> _expandBlankVariants(String standardRaw) {
+    final variants = <String>{};
+
+    void addCandidate(String s) {
+      final norm = _normalizeBlankToken(s);
+      if (norm.isNotEmpty) variants.add(norm);
+    }
+
+    addCandidate(standardRaw);
+    for (final part in standardRaw.split(RegExp(r'[|/｜]|(?:\s+或\s+)'))) {
+      final trimmed = part.trim();
+      if (trimmed.isEmpty) continue;
+      addCandidate(trimmed);
+      // Extract text outside & inside parentheses e.g. `引导词（Guide Words）`
+      final parenMatch =
+          RegExp(r'^([^（\(]+)[（\(]([^）\)]+)[）\)]$').firstMatch(trimmed);
+      if (parenMatch != null) {
+        addCandidate(parenMatch.group(1)!);
+        final inner = parenMatch.group(2)!;
+        // Ignore explanatory parenthetical examples starting with `如`
+        if (!inner.trim().startsWith('如')) {
+          addCandidate(inner);
+        }
+      }
+    }
+    return variants;
+  }
+
+  /// Evaluates each blank slot for [QuestionType.fillBlank] and returns per-slot correctness.
+  List<bool> evaluateFillBlankAnswers(List<String> userBlanks) {
+    final standards = effectiveBlankAnswers;
+    final slotCount = blankSlotCount;
+    final results = <bool>[];
+    for (var i = 0; i < slotCount; i++) {
+      final userVal = i < userBlanks.length ? userBlanks[i].trim() : '';
+      if (userVal.isEmpty || i >= standards.length) {
+        results.add(false);
+        continue;
+      }
+      final normUser = _normalizeBlankToken(userVal);
+      final accepted = _expandBlankVariants(standards[i]);
+      results.add(normUser.isNotEmpty && accepted.contains(normUser));
+    }
+    return results;
+  }
+
+  bool checkFillBlankAllCorrect(List<String> userBlanks) {
+    final eval = evaluateFillBlankAnswers(userBlanks);
+    return eval.isNotEmpty && eval.every((ok) => ok);
+  }
+
+  /// Returns `true` if the true/false question's correct answer is 正确, `false` if 错误.
+  bool? get trueFalseCorrectValue {
+    if (type != QuestionType.trueFalse) return null;
+    if (correctOptionLabels.isNotEmpty) {
+      final label = correctOptionLabels.first.trim().toUpperCase();
+      for (final opt in options) {
+        if (opt.label.trim().toUpperCase() == label) {
+          final parsed = _parseBoolText(opt.text);
+          if (parsed != null) return parsed;
+        }
+      }
+      final direct = _parseBoolText(label);
+      if (direct != null) return direct;
+      if (label == 'A') return true;
+      if (label == 'B') return false;
+    }
+    return _parseBoolText(answerText);
+  }
+
+  static bool? _parseBoolText(String raw) {
+    final s = raw
+        .trim()
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^(?:正确答案|标准答案|参考答案|答案)\s*[：:]\s*'), '');
+    if (s.contains('正确') ||
+        s == '对' ||
+        s == '√' ||
+        s == 'true' ||
+        s == 't' ||
+        s == 'yes' ||
+        s == '是') {
+      return true;
+    }
+    if (s.contains('错误') ||
+        s == '错' ||
+        s == '×' ||
+        s == 'x' ||
+        s == 'false' ||
+        s == 'f' ||
+        s == 'no' ||
+        s == '否') {
+      return false;
+    }
+    return null;
+  }
+
+  /// Ensures True/False questions always have reliable 2-option representations
+  /// even if imported without explicit A/B options.
+  List<QuestionOption> get effectiveOptions {
+    if (type == QuestionType.trueFalse && options.isEmpty) {
+      return const [
+        QuestionOption(label: 'A', text: '正确'),
+        QuestionOption(label: 'B', text: '错误'),
+      ];
+    }
+    return options;
   }
 
   static List<AnswerPoint> parsePointsFromText(String raw) {
@@ -168,7 +440,7 @@ class Question {
             .map((l) => l.trim())
             .where((l) => l.isNotEmpty)
             .toList();
-        if (lines.length >= 2 && lines.first.length <= 22) {
+        if (lines.length >= 2 && lines.first.length <= 24) {
           final cleanTitle = lines.first
               .replaceAll(RegExp(r'^[\*\-#\d\.\、\(\)（）①②③④⑤⑥\s]+'), '')
               .replaceAll('**', '')
@@ -197,7 +469,7 @@ class Question {
     if (lines.length >= 2) {
       final colonPoints = <AnswerPoint>[];
       final colonRegex = RegExp(
-        r'^(?:[\d]+[\.\、\)]|\([0-9一二三四五六七八九十]+\)|[①②③④⑤⑥⑦⑧⑨⑩]|[\-\*•])?\s*\*{0,2}([^：:\n]{2,18})\*{0,2}\s*[：:]\s*(.+)$',
+        r'^(?:[\d]+[\.\、\)]|\([0-9一二三四五六七八九十]+\)|[①②③④⑤⑥⑦⑧⑨⑩]|[\-\*•])?\s*\*{0,2}([^：:\n]{2,20})\*{0,2}\s*[：:]\s*(.+)$',
       );
       var matchedCount = 0;
       for (final line in lines) {
@@ -221,6 +493,15 @@ class Question {
   }
 
   String get displayAnswerSummary {
+    if (type == QuestionType.fillBlank && effectiveBlankAnswers.isNotEmpty) {
+      if (effectiveBlankAnswers.length == 1) {
+        return effectiveBlankAnswers.first;
+      }
+      return [
+        for (var i = 0; i < effectiveBlankAnswers.length; i++)
+          '第 ${i + 1} 空：${effectiveBlankAnswers[i]}',
+      ].join('\n');
+    }
     if (answerText.trim().isNotEmpty) return answerText.trim();
     if (answerPoints.isNotEmpty) {
       return answerPoints.map((p) => '${p.title}\n${p.detail}').join('\n\n');
@@ -232,7 +513,15 @@ class Question {
   }
 
   bool checkObjectiveAnswer(List<String> selectedLabels) {
-    if (!type.isObjective || correctOptionLabels.isEmpty) return false;
+    if (!type.isObjective) return false;
+    if (type == QuestionType.trueFalse &&
+        correctOptionLabels.isEmpty &&
+        trueFalseCorrectValue != null) {
+      final expectedLabel = trueFalseCorrectValue! ? 'A' : 'B';
+      return selectedLabels.length == 1 &&
+          selectedLabels.first.trim().toUpperCase() == expectedLabel;
+    }
+    if (correctOptionLabels.isEmpty) return false;
     final normalizedSelected =
         selectedLabels.map((e) => e.trim().toUpperCase()).toSet();
     final normalizedCorrect =
@@ -250,6 +539,7 @@ class Question {
     String? stem,
     List<QuestionOption>? options,
     List<String>? correctOptionLabels,
+    List<String>? blankAnswers,
     String? answerText,
     List<AnswerPoint>? answerPoints,
     String? explanation,
@@ -271,6 +561,7 @@ class Question {
       stem: stem ?? this.stem,
       options: options ?? this.options,
       correctOptionLabels: correctOptionLabels ?? this.correctOptionLabels,
+      blankAnswers: blankAnswers ?? this.blankAnswers,
       answerText: answerText ?? this.answerText,
       answerPoints: answerPoints ?? this.answerPoints,
       explanation: explanation ?? this.explanation,
@@ -294,6 +585,7 @@ class Question {
         'stem': stem,
         'options': options.map((o) => o.toJson()).toList(),
         'correctOptionLabels': correctOptionLabels,
+        'blankAnswers': blankAnswers,
         'answerText': answerText,
         'answerPoints': answerPoints.map((p) => p.toJson()).toList(),
         'explanation': explanation,
@@ -311,6 +603,7 @@ class Question {
     final rawOptions = (json['options'] as List?) ?? const [];
     final rawPoints = (json['answerPoints'] as List?) ?? const [];
     final rawCorrect = (json['correctOptionLabels'] as List?) ?? const [];
+    final rawBlanks = (json['blankAnswers'] as List?) ?? const [];
     final rawLastOpts = (json['lastUserOptions'] as List?) ?? const [];
 
     return Question(
@@ -327,6 +620,10 @@ class Question {
           .map((m) => QuestionOption.fromJson(Map<String, dynamic>.from(m)))
           .toList(),
       correctOptionLabels: rawCorrect.map((e) => e.toString()).toList(),
+      blankAnswers: rawBlanks
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
       answerText: (json['answerText'] ?? '').toString(),
       answerPoints: rawPoints
           .whereType<Map>()

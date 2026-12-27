@@ -201,18 +201,21 @@ class SampleDecks {
         chapter: '第 1 章  绪论',
         orderIndex: 10,
         type: QuestionType.fillBlank,
-        stem: '危险与可操作性分析（HAZOP）是以________为引导，对工艺参数偏离设计意图所导致的危险和可操作性问题进行系统识别的方法。',
+        stem:
+            '危险与可操作性分析（HAZOP）是以________为引导，结合________分析其偏离设计意图所导致的危险和可操作性问题的方法。',
+        blankAnswers: ['引导词|Guide Words', '工艺参数'],
         answerPoints: [
           AnswerPoint(
-            title: '标准填空答案',
+            title: '第 1 空',
             detail: '引导词（Guide Words，如无、过多、过少、反向、伴随等）',
           ),
           AnswerPoint(
-            title: '公式助记',
-            detail: '引导词 + 工艺参数（流量/温度/压力/液位）= 偏差（Deviation）。',
+            title: '第 2 空',
+            detail: '工艺参数（如流量、温度、压力、液位、组成等）',
           ),
         ],
-        answerText: '引导词（Guide Words）',
+        answerText: '第 1 空：引导词（Guide Words）\n第 2 空：工艺参数',
+        explanation: '公式助记：引导词 + 工艺参数（流量/温度/压力/液位）= 偏差（Deviation）。',
       ),
       const Question(
         id: 'ps_12',
@@ -375,24 +378,29 @@ class SampleDecks {
         deckId: deckId,
         chapter: '第 2 章  反应热风险评估',
         orderIndex: 19,
-        type: QuestionType.thinking,
-        stem: '当工艺评估判定反应热风险等级为 4 级或 5 级时，工程上有哪些典型风险削减措施？',
+        type: QuestionType.essay,
+        stem:
+            '某放热间歇反应操作温度 Tp = 60℃，最大绝热温升 ΔTad = 110℃，反应物料热累积度 X = 50%，溶剂常压沸点 MTT = 105℃，二次分解起始温度 TD24 = 130℃。试求算最高合成温度 MTSR，判定热风险情景并提出工程削减措施。',
         answerPoints: [
           AnswerPoint(
-            title: '工艺路线与操作优化',
-            detail: '改间歇为半间歇限速滴加或微通道连续流，降低物料热累积度与 MTSR。',
+            title: '步骤 1：计算最高合成温度 MTSR',
+            detail: 'MTSR = Tp + X × ΔTad = 60℃ + 50% × 110℃ = 115℃。',
           ),
           AnswerPoint(
-            title: '紧急冷却与淬灭抑制',
-            detail: '配置独立备用电源应急冷却系统、紧急终止剂注入或事故急冷槽（Dump Tank）。',
+            title: '步骤 2：对比四个关键温度判定风险情景',
+            detail:
+                '温度排序为 Tp (60℃) < MTT (105℃) < MTSR (115℃) < TD24 (130℃)，属于 Stoessel 第 3 类（中等偏高）情景：冷却失效会引发溶剂沸腾冲料，但暂未直接触发二次分解。',
           ),
           AnswerPoint(
-            title: '超压泄放与密闭捕集',
-            detail: '基于 DIERS 两相流计算设计爆破片/安全阀及下游气液分离捕集系统，严禁有毒物料直排大气。',
+            title: '步骤 3：提出工程削减与防控措施',
+            detail:
+                '① 改间歇为受控半间歇滴加或微通道连续流，将热累积度降至 30% 以下使 MTSR < MTT；② 配备独立应急冷却水及顶部冷凝回流/安全泄放捕集系统，防止溶剂冲料超压。',
           ),
         ],
         answerText:
-            '工艺路线与操作优化\n改间歇为半间歇限速滴加或微通道连续流，降低物料热累积度与 MTSR。\n\n紧急冷却与淬灭抑制\n配置独立备用电源应急冷却系统、紧急终止剂注入或事故急冷槽（Dump Tank）。\n\n超压泄放与密闭捕集\n基于 DIERS 两相流计算设计爆破片/安全阀及下游气液分离捕集系统，严禁有毒物料直排大气。',
+            '步骤 1：计算最高合成温度 MTSR\nMTSR = Tp + X × ΔTad = 60℃ + 50% × 110℃ = 115℃。\n\n步骤 2：对比四个关键温度判定风险情景\n温度排序为 Tp (60℃) < MTT (105℃) < MTSR (115℃) < TD24 (130℃)，属于 Stoessel 第 3 类情景：冷却失效会引发溶剂沸腾冲料，但暂未直接触发二次分解。\n\n步骤 3：提出工程削减与防控措施\n① 改间歇为受控半间歇滴加或微通道连续流，将热累积度降至 30% 以下使 MTSR < MTT；② 配备独立应急冷却水及顶部冷凝回流/安全泄放捕集系统，防止溶剂冲料超压。',
+        explanation:
+            '解题关键：牢记 MTSR = Tp + 累积度 × ΔTad，再依据 Tp、MTSR、MTT、TD24 的大小顺序对照 Stoessel 五类反应情景图即可快速准确作答。',
       ),
     ];
 

@@ -42,6 +42,7 @@ class _StudyScreenState extends State<StudyScreen> {
   late PageController _pageController;
 
   String? _selectedChapter;
+  QuestionType? _selectedTypeFilter;
   StudyScopeFilter _scopeFilter = StudyScopeFilter.all;
   bool _isRandomOrder = false;
   List<String> _shuffledIds = [];
@@ -103,12 +104,23 @@ class _StudyScreenState extends State<StudyScreen> {
     return list;
   }
 
+  Map<QuestionType, int> _availableTypeCounts(List<Question> base) {
+    final counts = <QuestionType, int>{};
+    for (final q in base) {
+      counts[q.type] = (counts[q.type] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   List<Question> _resolveQuestions() {
     final base = _baseQuestions();
     var filtered = base.where((q) {
       if (_selectedChapter != null) {
         final ch = q.chapter.trim().isEmpty ? '默认章节' : q.chapter.trim();
         if (ch != _selectedChapter) return false;
+      }
+      if (_selectedTypeFilter != null && q.type != _selectedTypeFilter) {
+        return false;
       }
       switch (_scopeFilter) {
         case StudyScopeFilter.all:
@@ -307,12 +319,55 @@ class _StudyScreenState extends State<StudyScreen> {
         ratedMastery: mastery,
       );
     });
+    final userText = question.type == QuestionType.fillBlank &&
+            current.blankInputs.isNotEmpty
+        ? current.blankInputs.join('；')
+        : current.draftText;
     widget.appState.recordAnswer(
       question: question,
       mastery: mastery,
-      userText: current.draftText,
+      userText: userText,
     );
     if (mastery == MasteryStatus.mastered) {
+      _scheduleAutoNextIfEnabled(questions);
+    }
+  }
+
+  void _handleBlankInputsChanged(Question question, List<String> inputs) {
+    final current = _quizStates[question.id] ?? const QuizAttemptState();
+    setState(() {
+      _quizStates[question.id] = current.copyWith(blankInputs: inputs);
+    });
+  }
+
+  void _handleSubmitFillBlank(Question question, List<Question> questions) {
+    final current = _quizStates[question.id] ?? const QuizAttemptState();
+    if (current.isSubmitted) return;
+
+    final slotCount = question.blankSlotCount;
+    final normalizedInputs = List<String>.generate(
+      slotCount,
+      (i) => i < current.blankInputs.length ? current.blankInputs[i].trim() : '',
+    );
+    final results = question.evaluateFillBlankAnswers(normalizedInputs);
+    final allCorrect = results.isNotEmpty && results.every((ok) => ok);
+    final mastery = allCorrect ? MasteryStatus.mastered : MasteryStatus.wrong;
+
+    setState(() {
+      _quizStates[question.id] = current.copyWith(
+        blankInputs: normalizedInputs,
+        blankResults: results,
+        isSubmitted: true,
+        isRevealed: true,
+        ratedMastery: mastery,
+      );
+    });
+    widget.appState.recordAnswer(
+      question: question,
+      mastery: mastery,
+      userText: normalizedInputs.join('；'),
+    );
+    if (allCorrect) {
       _scheduleAutoNextIfEnabled(questions);
     }
   }
@@ -397,6 +452,18 @@ class _StudyScreenState extends State<StudyScreen> {
   void _applyChapterFilter(String? chapter) {
     setState(() {
       _selectedChapter = chapter;
+      _currentIndex = 0;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_pageController.hasClients) {
+        _pageController.jumpToPage(0);
+      }
+    });
+  }
+
+  void _applyTypeFilter(QuestionType? type) {
+    setState(() {
+      _selectedTypeFilter = type;
       _currentIndex = 0;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -622,6 +689,7 @@ class _StudyScreenState extends State<StudyScreen> {
 
         final baseQuestions = _baseQuestions();
         final chapters = _availableChapters(baseQuestions);
+        final typeCounts = _availableTypeCounts(baseQuestions);
         final questions = _resolveQuestions();
         final safeIndex = questions.isEmpty
             ? 0
@@ -636,6 +704,7 @@ class _StudyScreenState extends State<StudyScreen> {
             currentQuestion != null;
 
         final hasActiveFilter = _selectedChapter != null ||
+            _selectedTypeFilter != null ||
             _scopeFilter != StudyScopeFilter.all ||
             _isRandomOrder;
 
@@ -660,6 +729,7 @@ class _StudyScreenState extends State<StudyScreen> {
                           textSecondary: textSecondary,
                           currentQuestion: currentQuestion,
                           chapters: chapters,
+                          typeCounts: typeCounts,
                           isWideScreen: isWideScreen,
                         ),
 
@@ -745,17 +815,27 @@ class _StudyScreenState extends State<StudyScreen> {
                                             questions,
                                           ),
                                       onRevealSubjectiveAnswer: () {
+                                        final latest =
+                                            _quizStates[q.id] ??
+                                            const QuizAttemptState();
                                         setState(() {
-                                          _quizStates[q.id] = qState.copyWith(
+                                          _quizStates[q.id] = latest.copyWith(
                                             isRevealed: true,
                                           );
                                         });
                                       },
                                       onDraftTextChanged: (txt) {
-                                        _quizStates[q.id] = qState.copyWith(
+                                        final latest =
+                                            _quizStates[q.id] ??
+                                            const QuizAttemptState();
+                                        _quizStates[q.id] = latest.copyWith(
                                           draftText: txt,
                                         );
                                       },
+                                      onBlankInputsChanged: (inputs) =>
+                                          _handleBlankInputsChanged(q, inputs),
+                                      onSubmitFillBlank: () =>
+                                          _handleSubmitFillBlank(q, questions),
                                       onSelfRateMastery: (mastery) =>
                                           _handleSelfRate(
                                             q,
@@ -872,6 +952,7 @@ class _StudyScreenState extends State<StudyScreen> {
     required Color textSecondary,
     required Question? currentQuestion,
     required List<String> chapters,
+    required Map<QuestionType, int> typeCounts,
     required bool isWideScreen,
   }) {
     return Padding(
@@ -923,6 +1004,8 @@ class _StudyScreenState extends State<StudyScreen> {
                 currentQuestion: currentQuestion,
                 availableChapters: chapters,
                 selectedChapter: _selectedChapter,
+                availableTypeCounts: typeCounts,
+                selectedTypeFilter: _selectedTypeFilter,
                 scopeFilter: _scopeFilter,
                 isRandomOrder: _isRandomOrder,
                 isWideScreen: isWideScreen,
@@ -932,6 +1015,7 @@ class _StudyScreenState extends State<StudyScreen> {
                   }
                 },
                 onSelectChapter: _applyChapterFilter,
+                onSelectTypeFilter: _applyTypeFilter,
                 onSelectScope: _applyScopeFilter,
                 onToggleRandom: _applyRandomOrder,
                 onCreateQuestion: widget.customQuestionIds == null
@@ -1046,6 +1130,7 @@ class _StudyScreenState extends State<StudyScreen> {
                       onPressed: () {
                         setState(() {
                           _selectedChapter = null;
+                          _selectedTypeFilter = null;
                           _scopeFilter = StudyScopeFilter.all;
                           _isRandomOrder = false;
                           _currentIndex = 0;
@@ -1113,6 +1198,7 @@ class _StudyScreenState extends State<StudyScreen> {
                 onPressed: () {
                   setState(() {
                     _selectedChapter = null;
+                    _selectedTypeFilter = null;
                     _scopeFilter = StudyScopeFilter.all;
                     _isRandomOrder = false;
                     _currentIndex = 0;

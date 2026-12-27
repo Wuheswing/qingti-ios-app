@@ -115,7 +115,7 @@ class ImportService {
 
   static const String sampleMarkdownTemplate = '''# 制药工程安全复习题库
 > 分类：专业课程
-> 简介：涵盖绪论与反应热风险评估高频考点
+> 简介：涵盖单选、多选、判断、多空填空、分步解答与思考题全题型示例
 
 ## 第 1 章  绪论
 
@@ -147,20 +147,31 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
 答案：正确
 解析：微反应器在线持液量可降至传统反应釜的千分之一以下，显著削减失控后果。
 
-5. [名词解释] 最大合成反应温度（MTSR）
+5. [填空题] HAZOP 危险与可操作性分析中，工艺偏差的标准构成公式为：________ + ________ = 偏差。
 参考答案：
-核心定义：在目标合成反应冷却失效时，由于未反应物料继续绝热放热所能达到的最高体系温度。
-工程意义：MTSR 是判断失控合成反应是否会进一步触发二次分解反应的关键温度阈值。
+第 1 空：引导词|Guide Words
+第 2 空：工艺参数
+解析：通过将“无、多、少、反向”等引导词与温度、压力、流量等工艺参数组合，系统识别潜在偏差。
+
+6. [解答题] 已知某间歇硝化反应工艺温度 Tp = 60℃，最大合成反应温度 MTSR = 115℃，物料绝热诱导期 TMRad = 24h 对应的温度 TD24 = 95℃，请判断其 Stoessel 反应热风险等级并给出分步工程控制建议。
+参考答案：
+步骤 1：排列关键特征温度顺序。本体系满足 Tp (60℃) < TD24 (95℃) < MTSR (115℃)，未达沸点即可能触发二次分解。
+步骤 2：判定 Stoessel 风险等级。因冷却失效后失控合成反应的最高温度 MTSR 已超过 TD24，属于高风险等级（4 级/5 级高危区间）。
+结论：必须优先采用本质安全改造（如改为微通道连续流、控制半间歇滴加速率降低热累积），并配置独立紧急冷却与安全仪表联锁（SIS）。
+解析：Stoessel 分级核心在于比较 Tp、MTSR、MTT 与 TD24 四个特征温度的相对位置。
 ''';
 
   static const String sampleCsvTemplate =
       '章节,题型,题干,选项A,选项B,选项C,选项D,答案,解析\n'
       '第 1 章 绪论,思考题,制药过程事故可体现出哪些特点？,,,,,"诱因多：多品种间歇生产易引起误投料；\n发展快：反应失控导致温压骤升；\n影响广：毒物扩散危及人员和环境。",记忆口诀：诱因多、发展快、影响广\n'
       '第 1 章 绪论,单选题,间歇式反应工艺最突出的安全风险来源是？,水电消耗恒定,人工频繁投料与非稳态热积累,连续稳态无切换,常温水相稀释,B,间歇釜式操作非稳态且人工介入多\n'
-      '第 2 章 热风险,判断题,只要反应釜配备了安全阀就无需评估最大绝热温升（ΔTad）。,,,,,错误,安全阀为被动泄放措施，产气过快时可能来不及泄压\n';
+      '第 1 章 绪论,多选题,本质安全设计（ISD）的核心原则包括哪些？,最小化,替代,缓和,简化,ABCD,最小化、替代、缓和、简化四大原则\n'
+      '第 2 章 热风险,判断题,只要反应釜配备了安全阀就无需评估最大绝热温升（ΔTad）。,,,,,错误,安全阀为被动泄放措施，产气过快时可能来不及泄压\n'
+      '第 2 章 热风险,填空题,HAZOP 分析中标准偏差公式为：________ + ________ = 偏差。,,,,,"引导词；工艺参数",引导词与工艺参数组合推导工艺偏差\n'
+      '第 2 章 热风险,解答题,当反应体系满足 Tp < TD24 < MTSR 时应如何评估与防控热失控风险？,,,,,"步骤 1：判断热失控风险等级，冷却失效后 MTSR 超过 TD24 极易诱发二次分解；\n步骤 2：优先采用半间歇控制加料速率或连续流降低物料热累积；\n结论：辅以独立紧急冷却、抑制剂注入与泄爆等保护层措施。",紧扣特征温度排序与本质安全优先原则\n';
 
   static const String sampleJsonTemplate = '''{
-  "title": "制药安全精选示例",
+  "title": "制药安全全题型精选示例",
   "category": "专业课程",
   "questions": [
     {
@@ -186,6 +197,48 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       ],
       "correctOptionLabels": ["A"],
       "explanation": "DSC 可用毫克级样品快速筛查热稳定性及分解热。"
+    },
+    {
+      "chapter": "第 1 章 绪论",
+      "type": "multipleChoice",
+      "stem": "制药过程本质安全设计（ISD）通常遵循哪些核心原则？",
+      "options": [
+        {"label": "A", "text": "最小化（Minimize）"},
+        {"label": "B", "text": "替代（Substitute）"},
+        {"label": "C", "text": "缓和（Moderate）"},
+        {"label": "D", "text": "简化（Simplify）"}
+      ],
+      "correctOptionLabels": ["A", "B", "C", "D"],
+      "explanation": "ISD 四大核心原则为最小化、替代、缓和与简化。"
+    },
+    {
+      "chapter": "第 2 章 反应热风险评估",
+      "type": "trueFalse",
+      "stem": "微通道连续流反应器持液量极小、传热能力强，适合强放热硝化工艺的本质安全改造。",
+      "options": [
+        {"label": "A", "text": "正确"},
+        {"label": "B", "text": "错误"}
+      ],
+      "correctOptionLabels": ["A"],
+      "explanation": "微反应器显著降低在线危险物料存量并提升移热效率。"
+    },
+    {
+      "chapter": "第 2 章 反应热风险评估",
+      "type": "fillBlank",
+      "stem": "HAZOP 分析中，标准偏差公式为：________ + ________ = 偏差。",
+      "blankAnswers": ["引导词|Guide Words", "工艺参数"],
+      "explanation": "引导词与温度、压力、流量等工艺参数组合得到偏差。"
+    },
+    {
+      "chapter": "第 2 章 反应热风险评估",
+      "type": "essay",
+      "stem": "简述当冷却失效后 MTSR 超过 TD24 时的热风险判定步骤与工程防控方案。",
+      "answerPoints": [
+        {"title": "步骤 1：风险判定", "detail": "MTSR > TD24 表明目标反应失控放热会直接触发二次分解，属于高风险热失控场景。"},
+        {"title": "步骤 2：本质安全降风险", "detail": "通过半间歇控速滴加、稀释或改用微通道连续流反应器，降低物料累积度与 MTSR。"},
+        {"title": "结论：多重保护层", "detail": "结合独立紧急冷却、联锁切断进料（SIS）及紧急泄放设施构成纵深防御。"}
+      ],
+      "explanation": "优先从源头降低 MTSR，再配置工程保护层。"
     }
   ]
 }''';
@@ -2235,6 +2288,18 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     '核心要点',
   ];
 
+  static const List<String> _blankAnswersAliases = [
+    'blankanswers',
+    'blanks',
+    'blank',
+    'fillanswers',
+    'fillblanks',
+    '填空答案',
+    '答案数组',
+    '填空题答案',
+    '空位答案',
+  ];
+
   static const List<String> _explanationAliases = [
     'explanation',
     'analysis',
@@ -2333,6 +2398,28 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       return QuestionType.fillBlank;
     }
     if ({
+      '解答题',
+      '解答',
+      '计算题',
+      '计算',
+      '案例分析题',
+      '案例分析',
+      '案例题',
+      '综合题',
+      '综合',
+      '分析题',
+      '论述题',
+      '论述',
+      '大题',
+      '应用题',
+      'essay',
+      'solution',
+      'calculation',
+      'longanswer',
+    }.contains(s)) {
+      return QuestionType.essay;
+    }
+    if ({
       '名词解释',
       '名词',
       '概念题',
@@ -2351,14 +2438,8 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       '简答',
       '问答题',
       '问答',
-      '论述题',
-      '论述',
       '主观题',
-      '解答题',
-      '综合题',
-      '案例分析题',
       'shortanswer',
-      'essay',
       'qa',
       'subjective',
     }.contains(s)) {
@@ -2383,6 +2464,8 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         return QuestionType.fillBlank;
       case '5':
         return QuestionType.shortAnswer;
+      case '6':
+        return QuestionType.essay;
     }
     return QuestionType.fromString(raw);
   }
@@ -2850,6 +2933,20 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       }
     }
 
+    // 5b. Parse Fill-in-the-Blank Answers (`blankAnswers` / `blanks` / `填空答案` / `答案数组`)
+    final rawBlanksVal = _lookupMapValue(json, _blankAnswersAliases);
+    final explicitBlankAnswers = <String>[];
+    if (rawBlanksVal is List) {
+      for (final item in rawBlanksVal) {
+        final s = (item ?? '').toString().trim();
+        if (s.isNotEmpty) explicitBlankAnswers.add(s);
+      }
+    } else if (rawBlanksVal is String && rawBlanksVal.trim().isNotEmpty) {
+      explicitBlankAnswers.addAll(
+        Question.parseBlankAnswersFromText(rawBlanksVal),
+      );
+    }
+
     // 6. Explanation (`explanation` / `analysis` / `解析` / `详解`)
     final explanation = _lookupMapString(json, _explanationAliases) ?? '';
 
@@ -2864,6 +2961,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       stem: stem,
       options: options,
       explicitCorrectLabels: parsedCorrectLabels,
+      explicitBlankAnswers: explicitBlankAnswers,
       rawAnswerText: rawAnswerText,
       explicitAnswerPoints: answerPoints,
       explanation: explanation,
@@ -3171,7 +3269,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     if (cells.length == 3) {
       if (cells[1].isEmpty) return null;
       final isFirstType = RegExp(
-        r'^(?:单选|多选|判断|填空|简答|思考|名词)',
+        r'^(?:单选|多选|判断|填空|解答|计算|案例|综合|分析|论述|简答|思考|名词)',
       ).hasMatch(cells[0]);
       return _buildNormalizedQuestion(
         id: '${defaultDeckId}_q_$index',
@@ -3323,7 +3421,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
   );
 
   static const String _typeKeywordGroup =
-      r'单选题|多选题|判断题|是非题|填空题|简答题|问答题|论述题|思考题|名词解释|单选|多选|判断|填空|简答|思考';
+      r'单选题|多选题|判断题|是非题|填空题|解答题|计算题|案例分析题|案例分析|案例题|综合题|分析题|论述题|简答题|问答题|思考题|名词解释|单选|多选|判断|填空|解答|计算|综合|论述|简答|思考';
 
   static ImportParseResult parseTxtOrMarkdown(
     String rawText, {
@@ -3855,7 +3953,8 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     _DraftQuestion draft,
   ) {
     final parenMatch = RegExp(
-      r'[\(\（]\s*([A-Fa-f]{1,6}|对|错|正确|错误|√|×)\s*[\)\）]',
+      r'[\(\（]\s*([A-Fa-f]{1,6}|对|错|正确|错误|√|×|✓|✕|True|False)\s*[\)\）]',
+      caseSensitive: false,
     ).firstMatch(stemLine);
     if (parenMatch != null) {
       draft.inlineParenAnswer ??= parenMatch.group(1)!.trim();
@@ -3877,6 +3976,7 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     required String stem,
     required List<QuestionOption> options,
     required List<String> explicitCorrectLabels,
+    List<String> explicitBlankAnswers = const [],
     required String rawAnswerText,
     required List<AnswerPoint> explicitAnswerPoints,
     required String explanation,
@@ -3884,21 +3984,29 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     final cleanChapter = chapter.trim().isEmpty ? '默认章节' : chapter.trim();
     final cleanAnswerRaw = rawAnswerText
         .replaceFirst(
-          RegExp(r'^(?:正确答案|标准答案|参考答案|答案)\s*[：:]\s*'),
+          RegExp(r'^(?:正确答案|标准答案|参考答案|标准填空答案|答案)\s*[：:]\s*'),
           '',
         )
         .trim();
+    final cleanExplicitBlanks = explicitBlankAnswers
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
 
-    final tfVerdict = _parseTrueFalseVerdict(cleanAnswerRaw);
+    final tfVerdictStrict = _parseTrueFalseVerdict(cleanAnswerRaw);
     final hasTrueFalseOptions = options.length == 2 &&
         _parseTrueFalseVerdict(options[0].text) != null &&
         _parseTrueFalseVerdict(options[1].text) != null;
+    final hasBlankPlaceholder = Question.blankPlaceholderPattern.hasMatch(stem);
 
     // 1. Determine QuestionType
     QuestionType resolvedType;
     if (explicitType != null) {
       resolvedType = explicitType;
-    } else if ((options.isEmpty && tfVerdict != null) || hasTrueFalseOptions) {
+    } else if (cleanExplicitBlanks.isNotEmpty && options.isEmpty) {
+      resolvedType = QuestionType.fillBlank;
+    } else if ((options.isEmpty && tfVerdictStrict != null) ||
+        hasTrueFalseOptions) {
       resolvedType = QuestionType.trueFalse;
     } else if (options.isNotEmpty) {
       final candidateLabels = explicitCorrectLabels.isNotEmpty
@@ -3907,10 +4015,9 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       resolvedType = candidateLabels.length > 1
           ? QuestionType.multipleChoice
           : QuestionType.singleChoice;
-    } else if (stem.contains('____') &&
+    } else if (hasBlankPlaceholder &&
         cleanAnswerRaw.isNotEmpty &&
-        !cleanAnswerRaw.contains('\n') &&
-        cleanAnswerRaw.length <= 24) {
+        explicitAnswerPoints.isEmpty) {
       resolvedType = QuestionType.fillBlank;
     } else if (RegExp(r'^(?:简述|试述|论述|列举|说明)').hasMatch(stem)) {
       resolvedType = QuestionType.shortAnswer;
@@ -3930,18 +4037,43 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         ];
       }
       if (explicitCorrectLabels.isNotEmpty) {
-        final first = explicitCorrectLabels.first.toUpperCase();
-        final v = _parseTrueFalseVerdict(first);
-        if (v != null) {
-          correctLabels = [_findTrueFalseOptionLabel(normalizedOptions, v)];
-        } else if (normalizedOptions.any((o) => o.label == first)) {
+        final first = explicitCorrectLabels.first.trim().toUpperCase();
+        final strictV = _parseTrueFalseVerdict(first);
+        if (strictV != null) {
+          correctLabels = [
+            _findTrueFalseOptionLabel(normalizedOptions, strictV),
+          ];
+        } else if (normalizedOptions.any((o) => o.label.toUpperCase() == first)) {
           correctLabels = [first];
+        } else {
+          final looseV = _parseTrueFalseVerdict(first, allowNumericAndAB: true);
+          if (looseV != null) {
+            correctLabels = [
+              _findTrueFalseOptionLabel(normalizedOptions, looseV),
+            ];
+          }
         }
       }
-      if (correctLabels.isEmpty && tfVerdict != null) {
+      if (correctLabels.isEmpty && tfVerdictStrict != null) {
         correctLabels = [
-          _findTrueFalseOptionLabel(normalizedOptions, tfVerdict),
+          _findTrueFalseOptionLabel(normalizedOptions, tfVerdictStrict),
         ];
+      }
+      if (correctLabels.isEmpty) {
+        final upperAns = cleanAnswerRaw.toUpperCase();
+        if (normalizedOptions.any((o) => o.label.toUpperCase() == upperAns)) {
+          correctLabels = [upperAns];
+        } else {
+          final looseVerdict = _parseTrueFalseVerdict(
+            cleanAnswerRaw,
+            allowNumericAndAB: true,
+          );
+          if (looseVerdict != null) {
+            correctLabels = [
+              _findTrueFalseOptionLabel(normalizedOptions, looseVerdict),
+            ];
+          }
+        }
       }
       if (correctLabels.isEmpty) {
         correctLabels =
@@ -3961,6 +4093,38 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
         options: normalizedOptions,
         correctOptionLabels: correctLabels,
         answerText: displayTf,
+        explanation: explanation,
+      );
+    }
+
+    if (resolvedType == QuestionType.fillBlank) {
+      final resolvedBlanks = cleanExplicitBlanks.isNotEmpty
+          ? cleanExplicitBlanks
+          : Question.parseBlankAnswersFromText(
+              cleanAnswerRaw,
+              answerPoints: explicitAnswerPoints,
+            );
+      final formattedBlankAnswer = resolvedBlanks.length >= 2
+          ? [
+              for (var i = 0; i < resolvedBlanks.length; i++)
+                '第 ${i + 1} 空：${resolvedBlanks[i]}',
+            ].join('\n')
+          : (resolvedBlanks.length == 1
+                ? resolvedBlanks.first
+                : cleanAnswerRaw);
+
+      return Question(
+        id: id,
+        deckId: deckId,
+        chapter: cleanChapter,
+        orderIndex: orderIndex,
+        type: QuestionType.fillBlank,
+        stem: stem,
+        options: const [],
+        correctOptionLabels: const [],
+        blankAnswers: resolvedBlanks,
+        answerText: formattedBlankAnswer,
+        answerPoints: const [],
         explanation: explanation,
       );
     }
@@ -4126,20 +4290,40 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
     return const [];
   }
 
-  static bool? _parseTrueFalseVerdict(String raw) {
+  static bool? _parseTrueFalseVerdict(
+    String raw, {
+    bool allowNumericAndAB = false,
+  }) {
     final s = raw
         .trim()
         .toLowerCase()
         .replaceAll(RegExp(r'^[\(\（\[\【]|[\)\）\]\】。\.]$'), '')
         .trim();
-    if ({'对', '正确', '√', 'true', 't', 'yes', '是'}.contains(s)) {
+    if ({'对', '正确', '√', '✓', '✔', 'true', 't', 'yes', 'y', '是'}.contains(s)) {
       return true;
     }
-    if ({'错', '错误', '×', 'x', 'false', 'f', 'no', '否'}.contains(s)) {
+    if ({
+      '错',
+      '错误',
+      '×',
+      '✕',
+      '✖',
+      '✗',
+      'x',
+      'false',
+      'f',
+      'no',
+      'n',
+      '否',
+    }.contains(s)) {
       return false;
     }
     if (s == 'a（正确）' || s == 'a(正确)') return true;
     if (s == 'b（错误）' || s == 'b(错误)') return false;
+    if (allowNumericAndAB) {
+      if (s == '1' || s == 'a') return true;
+      if (s == '0' || s == 'b') return false;
+    }
     return null;
   }
 
@@ -4276,13 +4460,29 @@ D. 简化（Simplify）：消除不必要的复杂管路与误操作点
       buffer.writeln('${i + 1}. [${q.type.label}] ${q.stem.trim()}');
 
       if (q.type == QuestionType.trueFalse) {
-        for (final opt in q.options) {
+        for (final opt in q.effectiveOptions) {
           buffer.writeln('${opt.label}. ${opt.text}');
         }
         final label = q.correctOptionLabels.isNotEmpty
             ? q.correctOptionLabels.first
-            : q.answerText.trim();
+            : (q.trueFalseCorrectValue != null
+                  ? (q.trueFalseCorrectValue! ? 'A' : 'B')
+                  : q.answerText.trim());
         buffer.writeln('答案：$label');
+      } else if (q.type == QuestionType.fillBlank) {
+        final blanks = q.effectiveBlankAnswers;
+        if (blanks.length >= 2) {
+          buffer.writeln('参考答案：');
+          for (var bIdx = 0; bIdx < blanks.length; bIdx++) {
+            buffer.writeln('第 ${bIdx + 1} 空：${blanks[bIdx]}');
+          }
+        } else if (blanks.length == 1) {
+          buffer.writeln('答案：${blanks.first}');
+        } else if (q.answerText.trim().isNotEmpty) {
+          buffer.writeln('答案：${q.answerText.trim()}');
+        } else {
+          buffer.writeln('答案：暂无参考答案');
+        }
       } else if (q.type.isObjective) {
         for (final opt in q.options) {
           buffer.writeln('${opt.label}. ${opt.text}');

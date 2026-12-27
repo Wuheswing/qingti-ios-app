@@ -19,11 +19,14 @@ Future<void> showStudyToolsSheet({
   required Question? currentQuestion,
   required List<String> availableChapters,
   required String? selectedChapter,
+  Map<QuestionType, int> availableTypeCounts = const {},
+  QuestionType? selectedTypeFilter,
   required StudyScopeFilter scopeFilter,
   required bool isRandomOrder,
   required bool isWideScreen,
   required VoidCallback onOpenWebSearch,
   required ValueChanged<String?> onSelectChapter,
+  ValueChanged<QuestionType?>? onSelectTypeFilter,
   required ValueChanged<StudyScopeFilter> onSelectScope,
   required ValueChanged<bool> onToggleRandom,
   VoidCallback? onCreateQuestion,
@@ -40,6 +43,8 @@ Future<void> showStudyToolsSheet({
       currentQuestion: currentQuestion,
       availableChapters: availableChapters,
       selectedChapter: selectedChapter,
+      availableTypeCounts: availableTypeCounts,
+      selectedTypeFilter: selectedTypeFilter,
       scopeFilter: scopeFilter,
       isRandomOrder: isRandomOrder,
       isWideScreen: isWideScreen,
@@ -51,6 +56,12 @@ Future<void> showStudyToolsSheet({
         Navigator.of(ctx).pop();
         onSelectChapter(chapter);
       },
+      onSelectTypeFilter: onSelectTypeFilter == null
+          ? null
+          : (type) {
+              Navigator.of(ctx).pop();
+              onSelectTypeFilter(type);
+            },
       onSelectScope: (scope) {
         Navigator.of(ctx).pop();
         onSelectScope(scope);
@@ -86,11 +97,14 @@ class StudyToolsSheet extends StatelessWidget {
   final Question? currentQuestion;
   final List<String> availableChapters;
   final String? selectedChapter;
+  final Map<QuestionType, int> availableTypeCounts;
+  final QuestionType? selectedTypeFilter;
   final StudyScopeFilter scopeFilter;
   final bool isRandomOrder;
   final bool isWideScreen;
   final VoidCallback onOpenWebSearch;
   final ValueChanged<String?> onSelectChapter;
+  final ValueChanged<QuestionType?>? onSelectTypeFilter;
   final ValueChanged<StudyScopeFilter> onSelectScope;
   final ValueChanged<bool> onToggleRandom;
   final VoidCallback? onCreateQuestion;
@@ -103,11 +117,14 @@ class StudyToolsSheet extends StatelessWidget {
     required this.currentQuestion,
     required this.availableChapters,
     required this.selectedChapter,
+    this.availableTypeCounts = const {},
+    this.selectedTypeFilter,
     required this.scopeFilter,
     required this.isRandomOrder,
     required this.isWideScreen,
     required this.onOpenWebSearch,
     required this.onSelectChapter,
+    this.onSelectTypeFilter,
     required this.onSelectScope,
     required this.onToggleRandom,
     this.onCreateQuestion,
@@ -362,6 +379,39 @@ class StudyToolsSheet extends StatelessWidget {
                               ),
                             ],
                           ),
+                          if (availableTypeCounts.isNotEmpty) ...[
+                            const SizedBox(height: 14),
+                            const Text(
+                              '按题型专项刷题',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                ChoiceChip(
+                                  label: const Text('全部题型'),
+                                  selected: selectedTypeFilter == null,
+                                  onSelected: (_) =>
+                                      onSelectTypeFilter?.call(null),
+                                ),
+                                for (final type in QuestionType.values)
+                                  if ((availableTypeCounts[type] ?? 0) > 0)
+                                    ChoiceChip(
+                                      label: Text(
+                                        '${type.label} (${availableTypeCounts[type]})',
+                                      ),
+                                      selected: selectedTypeFilter == type,
+                                      onSelected: (_) =>
+                                          onSelectTypeFilter?.call(type),
+                                    ),
+                              ],
+                            ),
+                          ],
                           if (availableChapters.isNotEmpty) ...[
                             const SizedBox(height: 14),
                             const Text(

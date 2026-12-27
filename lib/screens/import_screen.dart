@@ -77,7 +77,15 @@ class _ImportScreenState extends State<ImportScreen> {
   );
   ExtractedDocumentResult? _extractedDocMeta;
   int _targetQuestionCount = 10;
-  QuestionPreference _questionPreference = QuestionPreference.subjectiveFocus;
+  QuestionPreference _questionPreference = QuestionPreference.mixed;
+  final Set<QuestionType> _selectedQuestionTypes = {
+    QuestionType.singleChoice,
+    QuestionType.multipleChoice,
+    QuestionType.trueFalse,
+    QuestionType.fillBlank,
+    QuestionType.essay,
+    QuestionType.thinking,
+  };
   List<Question> _generatedQuestions = [];
   final Set<String> _expandedGenQuestionIds = {};
   bool _genSaveToExisting = false;
@@ -453,6 +461,7 @@ class _ImportScreenState extends State<ImportScreen> {
       sourceText: text,
       count: _targetQuestionCount,
       preference: _questionPreference,
+      selectedTypes: Set<QuestionType>.from(_selectedQuestionTypes),
       deckId: 'preview_offline',
       defaultChapter: defaultChap,
     );
@@ -496,6 +505,7 @@ class _ImportScreenState extends State<ImportScreen> {
         settings: widget.appState.settings,
         count: _targetQuestionCount,
         preference: _questionPreference,
+        selectedTypes: Set<QuestionType>.from(_selectedQuestionTypes),
         deckId: 'preview_ai',
         defaultChapter: defaultChap,
       );
@@ -1480,7 +1490,75 @@ class _ImportScreenState extends State<ImportScreen> {
               return ChoiceChip(
                 label: Text(pref.label),
                 selected: _questionPreference == pref,
-                onSelected: (_) => setState(() => _questionPreference = pref),
+                onSelected: (_) {
+                  setState(() {
+                    _questionPreference = pref;
+                    _selectedQuestionTypes
+                      ..clear()
+                      ..addAll(AiGeneratorService.defaultTypesForPreference(pref));
+                  });
+                },
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Text(
+                '包含题型（可多选）',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: secondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '已选 ${_selectedQuestionTypes.length} 种',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: accent,
+                ),
+              ),
+              const Spacer(),
+              if (_selectedQuestionTypes.length < QuestionType.values.length)
+                TextButton(
+                  onPressed: () {
+                    setState(() {
+                      _selectedQuestionTypes.addAll(QuestionType.values);
+                    });
+                  },
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: const Text('全选', style: TextStyle(fontSize: 12)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: QuestionType.values.map((type) {
+              final isSelected = _selectedQuestionTypes.contains(type);
+              return FilterChip(
+                label: Text(type.label, style: const TextStyle(fontSize: 12.5)),
+                selected: isSelected,
+                onSelected: (checked) {
+                  if (!checked && _selectedQuestionTypes.length <= 1) {
+                    _showSnack('请至少保留一种出题题型', isError: true);
+                    return;
+                  }
+                  setState(() {
+                    if (checked) {
+                      _selectedQuestionTypes.add(type);
+                    } else {
+                      _selectedQuestionTypes.remove(type);
+                    }
+                  });
+                },
               );
             }).toList(),
           ),
@@ -2396,11 +2474,19 @@ class _QuestionPreviewCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (question.options.isNotEmpty) ...[
-                    ...question.options.map((opt) {
-                      final isCorrect = question.correctOptionLabels.contains(
-                        opt.label.toUpperCase(),
-                      );
+                  if (question.effectiveOptions.isNotEmpty) ...[
+                    ...question.effectiveOptions.map((opt) {
+                      final isCorrect =
+                          question.correctOptionLabels.contains(
+                            opt.label.toUpperCase(),
+                          ) ||
+                          (question.type == QuestionType.trueFalse &&
+                              question.correctOptionLabels.isEmpty &&
+                              question.trueFalseCorrectValue != null &&
+                              ((question.trueFalseCorrectValue! &&
+                                      opt.label.toUpperCase() == 'A') ||
+                                  (!question.trueFalseCorrectValue! &&
+                                      opt.label.toUpperCase() == 'B')));
                       return Container(
                         margin: const EdgeInsets.only(bottom: 6),
                         padding: const EdgeInsets.symmetric(
@@ -2472,15 +2558,109 @@ class _QuestionPreviewCard extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          '参考答案',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                          ),
+                        Row(
+                          children: [
+                            const Text(
+                              '参考答案',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            if (question.type == QuestionType.trueFalse &&
+                                question.trueFalseCorrectValue != null) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: question.trueFalseCorrectValue!
+                                      ? (isDark
+                                            ? AppColors.darkBadgeGreen
+                                            : AppColors.primaryGreen)
+                                      : AppColors.errorCoral,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  question.trueFalseCorrectValue!
+                                      ? '✓ 正确'
+                                      : '✕ 错误',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                         const SizedBox(height: 8),
-                        if (points.isNotEmpty)
+                        if (question.type == QuestionType.fillBlank &&
+                            question.effectiveBlankAnswers.isNotEmpty)
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: List.generate(
+                              question.effectiveBlankAnswers.length,
+                              (bIdx) {
+                                final ans = question.effectiveBlankAnswers[bIdx];
+                                final accent = isDark
+                                    ? AppColors.darkPrimaryGreen
+                                    : AppColors.primaryGreen;
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? AppColors.darkSurface
+                                        : AppColors.lightSurface,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(color: mintBorder),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: accent.withValues(alpha: 0.14),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          '第 ${bIdx + 1} 空',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: accent,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          ans,
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          )
+                        else if (points.isNotEmpty)
                           ...List.generate(points.length, (pIdx) {
                             final pt = points[pIdx];
                             return Padding(

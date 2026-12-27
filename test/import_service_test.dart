@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:qingti_app/data/sample_decks.dart';
 import 'package:qingti_app/models/app_settings.dart';
+import 'package:qingti_app/models/deck.dart';
 import 'package:qingti_app/models/question.dart';
 import 'package:qingti_app/screens/import_screen.dart';
 import 'package:qingti_app/services/ai_generator_service.dart';
@@ -485,6 +486,239 @@ Q: 为什么小试安全的工艺放大后可能发生热失控？
       );
       expect(q18Md.explanation, q18Orig.explanation);
     });
+
+    test('TXT / Markdown / CSV / JSON / Word 全面支持填空题(多空)、判断题(多写法)、解答题(分步)与无损往返', () {
+      // 1. TXT / Markdown: 多空填空题、隐式空位填空题、多种判断题写法、多种解答题别名
+      const richMd = '''
+# 全题型兼容专项测试
+> 分类：专业课程
+
+## 第 1 章 核心测试
+
+1. [填空题] HAZOP 分析中标准偏差公式为：________ + ________ = 偏差。
+参考答案：
+第 1 空：引导词|Guide Words
+第 2 空：工艺参数
+解析：引导词组合工艺参数推导偏差。
+
+2. 反应热风险评估中，最大合成反应温度缩写为（  ），绝热诱导期缩写为（  ）。
+答案：MTSR；TMRad
+
+3. [判断题] 氮气吹扫后无需测氧即可入釜。
+答案：0
+
+4. [判断题] 微反应器可大幅减少在线危险物料持液量。
+答案：T
+
+5. [判断题] 安全阀可完全替代本质安全设计。
+答案：False
+
+6. [判断题] 工艺安全评估应贯穿全生命周期。
+答案：是
+
+7. [判断题] 物料绝热温升越大风险越低。
+答案：B
+
+8. [计算题] 已知 Tp=60℃，TD24=95℃，MTSR=115℃，请判定 Stoessel 风险等级并给出分步控制方案。
+参考答案：
+步骤 1：比较特征温度顺序 Tp < TD24 < MTSR。
+步骤 2：因 MTSR 超过 TD24，判定为高危热失控风险等级。
+结论：采用微通道连续流改造并配置独立紧急冷却联锁。
+解析：紧扣特征温度排序。
+
+9. 【案例分析题】分析某车间放大生产热失控原因。
+参考答案：
+步骤 1：比表面积下降导致移热能力不足。
+结论：需优化换热并控制滴加速率。
+
+10. [论述题] 论述本质安全设计四大策略。
+参考答案：
+步骤 1：最小化与替代减少源头危害。
+结论：缓和与简化降低操作失误风险。
+''';
+      final parsedMd = ImportService.parseQuestions(richMd);
+      expect(parsedMd.questions.length, 10);
+
+      // Multi-blank explicit fillBlank
+      final fb1 = parsedMd.questions[0];
+      expect(fb1.type, QuestionType.fillBlank);
+      expect(fb1.blankAnswers, ['引导词|Guide Words', '工艺参数']);
+      expect(fb1.effectiveBlankAnswers, ['引导词|Guide Words', '工艺参数']);
+      expect(fb1.checkFillBlankAllCorrect(['Guide Words', '工艺参数']), isTrue);
+
+      // Implicit paren blank fillBlank (no explicit [填空题] tag)
+      final fb2 = parsedMd.questions[1];
+      expect(fb2.type, QuestionType.fillBlank);
+      expect(fb2.blankAnswers, ['MTSR', 'TMRad']);
+
+      // True/False variants: 0, T, False, 是, B (all auto-populated A=正确, B=错误)
+      final tfExpectations = [false, true, false, true, false];
+      for (var i = 0; i < tfExpectations.length; i++) {
+        final tf = parsedMd.questions[2 + i];
+        expect(tf.type, QuestionType.trueFalse);
+        expect(tf.options.length, 2);
+        expect(tf.options[0].text, '正确');
+        expect(tf.options[1].text, '错误');
+        expect(tf.trueFalseCorrectValue, tfExpectations[i]);
+        expect(tf.correctOptionLabels, [tfExpectations[i] ? 'A' : 'B']);
+      }
+
+      // Essay aliases: 计算题, 案例分析题, 论述题 -> QuestionType.essay
+      expect(parsedMd.questions[7].type, QuestionType.essay);
+      expect(parsedMd.questions[7].effectiveAnswerPoints.length, 3);
+      expect(parsedMd.questions[7].effectiveAnswerPoints.first.title, '步骤 1');
+      expect(parsedMd.questions[8].type, QuestionType.essay);
+      expect(parsedMd.questions[9].type, QuestionType.essay);
+
+      // 2. Markdown & JSON Lossless Round-Trip for fillBlank + trueFalse + essay
+      final now = DateTime(2026, 1, 1);
+      final roundTripDeck = StudyDeck(
+        id: 'rt_deck',
+        title: '三新题型往返验证',
+        subtitle: '填空判断解答无损测试',
+        category: '专业课程',
+        createdAt: now,
+        updatedAt: now,
+        questions: [fb1, fb2, parsedMd.questions[3], parsedMd.questions[4], parsedMd.questions[7]],
+      );
+
+      final exportedMd = ImportService.exportDeckToMarkdown(roundTripDeck);
+      expect(exportedMd, contains('第 1 空：引导词|Guide Words'));
+      expect(exportedMd, contains('第 2 空：工艺参数'));
+      final reimportedMd = ImportService.parseQuestions(exportedMd);
+      expect(reimportedMd.questions.length, roundTripDeck.questions.length);
+      expect(reimportedMd.questions[0].type, QuestionType.fillBlank);
+      expect(reimportedMd.questions[0].blankAnswers, ['引导词|Guide Words', '工艺参数']);
+      expect(reimportedMd.questions[1].blankAnswers, ['MTSR', 'TMRad']);
+      expect(reimportedMd.questions[2].type, QuestionType.trueFalse);
+      expect(reimportedMd.questions[2].trueFalseCorrectValue, isTrue);
+      expect(reimportedMd.questions[3].trueFalseCorrectValue, isFalse);
+      expect(reimportedMd.questions[4].type, QuestionType.essay);
+      expect(reimportedMd.questions[4].effectiveAnswerPoints.length, 3);
+
+      final exportedJson = ImportService.exportDeckToJson(roundTripDeck);
+      final reimportedJson = ImportService.parseQuestions(exportedJson);
+      expect(reimportedJson.questions.length, roundTripDeck.questions.length);
+      expect(reimportedJson.questions[0].blankAnswers, ['引导词|Guide Words', '工艺参数']);
+      expect(reimportedJson.questions[4].type, QuestionType.essay);
+
+      // 3. JSON flexible aliases for blankAnswers, trueFalse, essay
+      const flexibleNewTypesJson = '''
+[
+  {
+    "type": "fillBlank",
+    "stem": "ESD 系统中，安全完整性等级英文缩写为 ________，保护层分析缩写为 ________。",
+    "填空答案": ["SIL", "LOPA"]
+  },
+  {
+    "type": "填空题",
+    "stem": "反应釜冷却失效最高温度称为 ________，热分析仪缩写 ________。",
+    "blanks": "MTSR；DSC"
+  },
+  {
+    "type": "判断题",
+    "stem": "绝热诱导期越短风险越高。",
+    "answer": 1
+  },
+  {
+    "type": "solution",
+    "stem": "请分步说明热失控应急处置流程。",
+    "answerPoints": [
+      {"title": "步骤 1：切断进料", "detail": "立即关闭滴加阀并启动联锁。"},
+      {"title": "结论：紧急冷却", "detail": "开启事故冷却水并视压力开启泄放。"}
+    ]
+  },
+  {
+    "type": "calculation",
+    "stem": "计算某放热反应的绝热温升 ΔTad。",
+    "answer": "步骤 1：代入反应焓与比热容公式。\\n结论：求得绝热温升值。"
+  }
+]
+''';
+      final parsedJson = ImportService.parseQuestions(flexibleNewTypesJson);
+      expect(parsedJson.questions.length, 5);
+      expect(parsedJson.questions[0].type, QuestionType.fillBlank);
+      expect(parsedJson.questions[0].blankAnswers, ['SIL', 'LOPA']);
+      expect(parsedJson.questions[1].type, QuestionType.fillBlank);
+      expect(parsedJson.questions[1].blankAnswers, ['MTSR', 'DSC']);
+      expect(parsedJson.questions[2].type, QuestionType.trueFalse);
+      expect(parsedJson.questions[2].trueFalseCorrectValue, isTrue);
+      expect(parsedJson.questions[2].options.length, 2);
+      expect(parsedJson.questions[3].type, QuestionType.essay);
+      expect(parsedJson.questions[3].effectiveAnswerPoints.length, 2);
+      expect(parsedJson.questions[4].type, QuestionType.essay);
+
+      // 4. Built-in Sample Templates (Markdown / CSV / JSON) all cover all 6 key types
+      for (final template in [
+        ImportService.sampleMarkdownTemplate,
+        ImportService.sampleCsvTemplate,
+        ImportService.sampleJsonTemplate,
+      ]) {
+        final parsedTemplate = ImportService.parseQuestions(template);
+        final types = parsedTemplate.questions.map((q) => q.type).toSet();
+        expect(types, containsAll([
+          QuestionType.singleChoice,
+          QuestionType.multipleChoice,
+          QuestionType.trueFalse,
+          QuestionType.fillBlank,
+          QuestionType.essay,
+          QuestionType.thinking,
+        ]));
+        final fb = parsedTemplate.questions
+            .firstWhere((q) => q.type == QuestionType.fillBlank);
+        expect(fb.effectiveBlankAnswers.length, greaterThanOrEqualTo(2));
+        final essay = parsedTemplate.questions
+            .firstWhere((q) => q.type == QuestionType.essay);
+        expect(essay.effectiveAnswerPoints.length, greaterThanOrEqualTo(2));
+      }
+
+      // 5. Word (.docx) table with 填空题 / 判断题 / 解答题
+      const docxXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>题型</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>题干</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>答案</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>填空题</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HAZOP 偏差等于 ________ 加 ________。</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>引导词；工艺参数</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>判断题</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>微通道反应器持液量极小。</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>√</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>解答题</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>分步说明间歇反应热失控原因。</w:t></w:r></w:p></w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>步骤 1：比表面积下降</w:t></w:r></w:p>
+          <w:p><w:r><w:t>结论：放大需重新校核移热能力</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>''';
+      final docxArchive = Archive()
+        ..addFile(ArchiveFile.string('word/document.xml', docxXml));
+      final docxBytes = Uint8List.fromList(ZipEncoder().encode(docxArchive));
+      final extractedDocx = ImportService.extractDocumentFromBytes(
+        docxBytes,
+        fileName: 'new_types.docx',
+      );
+      final parsedDocx = ImportService.parseQuestions(extractedDocx.text);
+      expect(parsedDocx.questions.length, 3);
+      expect(parsedDocx.questions[0].type, QuestionType.fillBlank);
+      expect(parsedDocx.questions[0].blankAnswers, ['引导词', '工艺参数']);
+      expect(parsedDocx.questions[1].type, QuestionType.trueFalse);
+      expect(parsedDocx.questions[1].trueFalseCorrectValue, isTrue);
+      expect(parsedDocx.questions[2].type, QuestionType.essay);
+      expect(parsedDocx.questions[2].effectiveAnswerPoints.length, 2);
+    });
   });
 
   group('AiGeneratorService - 免 Key 本地规则提炼与 AI 接口解析', () {
@@ -597,6 +831,172 @@ Q: 为什么小试安全的工艺放大后可能发生热失控？
       expect(generated.first.effectiveAnswerPoints.length, 2);
       expect(generated.first.effectiveAnswerPoints.first.title, '持液量极小');
     });
+
+    test('generateQuestionsOffline 指定 selectedTypes={fillBlank, trueFalse, essay} 严格产出三类新题型', () {
+      const targetTypes = {
+        QuestionType.fillBlank,
+        QuestionType.trueFalse,
+        QuestionType.essay,
+      };
+      final cards = AiGeneratorService.generateQuestionsOffline(
+        sourceText: AiGeneratorService.sampleLectureMaterial,
+        count: 9,
+        selectedTypes: targetTypes,
+      );
+
+      expect(cards.length, 9);
+      // 严禁出现未勾选的选择题或其他题型
+      expect(cards.every((q) => targetTypes.contains(q.type)), isTrue);
+      expect(cards.any((q) => q.type.isChoice), isFalse);
+
+      final fillBlanks = cards.where((q) => q.type == QuestionType.fillBlank).toList();
+      final trueFalses = cards.where((q) => q.type == QuestionType.trueFalse).toList();
+      final essays = cards.where((q) => q.type == QuestionType.essay).toList();
+
+      expect(fillBlanks, isNotEmpty);
+      expect(trueFalses, isNotEmpty);
+      expect(essays, isNotEmpty);
+
+      for (final fb in fillBlanks) {
+        expect(fb.stem, contains('____'));
+        expect(fb.blankAnswers, isNotEmpty);
+        expect(fb.effectiveBlankAnswers, isNotEmpty);
+        expect(fb.checkFillBlankAllCorrect(fb.blankAnswers), isTrue);
+      }
+
+      for (final tf in trueFalses) {
+        expect(tf.options.length, 2);
+        expect(tf.trueFalseCorrectValue, isNotNull);
+        expect(tf.correctOptionLabels, hasLength(1));
+      }
+
+      for (final es in essays) {
+        expect(es.answerPoints.length, greaterThanOrEqualTo(2));
+        expect(es.answerPoints.first.title, startsWith('步骤 1'));
+        expect(es.answerPoints.last.title, startsWith('结论'));
+      }
+
+      // 纯要点讲义（无名词术语块）也应同样支持生成填空、判断、解答三题型
+      const bulletOnlyLecture = '''
+## 反应釜放大控制要点
+- 搅拌强化：采用高效多层搅拌桨显著降低局部过热风险。
+- 控速滴加：通过半间歇控速滴加大幅减少未反应物料热累积。
+- 独立冷却：配置应急冷却水源延长热失控安全裕度。
+''';
+      final bulletCards = AiGeneratorService.generateQuestionsOffline(
+        sourceText: bulletOnlyLecture,
+        count: 6,
+        selectedTypes: targetTypes,
+      );
+      expect(bulletCards, isNotEmpty);
+      expect(bulletCards.every((q) => targetTypes.contains(q.type)), isTrue);
+      expect(bulletCards.any((q) => q.type == QuestionType.fillBlank), isTrue);
+      expect(bulletCards.any((q) => q.type == QuestionType.trueFalse), isTrue);
+      expect(bulletCards.any((q) => q.type == QuestionType.essay), isTrue);
+    });
+
+    test('generateQuestionsWithAi 正确传递 fillBlank/trueFalse/essay 命题指令并解析结果', () async {
+      String? capturedSystemPrompt;
+      String? capturedUserPrompt;
+
+      final mockClient = MockClient((request) async {
+        final bodyMap = jsonDecode(request.body) as Map<String, dynamic>;
+        final messages = bodyMap['messages'] as List;
+        capturedSystemPrompt = messages[0]['content'] as String;
+        capturedUserPrompt = messages[1]['content'] as String;
+
+        const aiPayload = {
+          'choices': [
+            {
+              'message': {
+                'content': '''```json
+[
+  {
+    "chapter": "第 1 章 制药工艺热安全",
+    "type": "fillBlank",
+    "stem": "反应热风险评估中，________ 表示冷却失效后的最高合成温度，________ 表示绝热诱导期。",
+    "options": [],
+    "correctOptionLabels": [],
+    "blankAnswers": ["MTSR", "TMRad"],
+    "answerText": "第 1 空：MTSR\\n第 2 空：TMRad",
+    "explanation": "MTSR 与 TMRad 是 Stoessel 风险分级核心指标。"
+  },
+  {
+    "chapter": "第 1 章 制药工艺热安全",
+    "type": "trueFalse",
+    "stem": "微通道连续流反应器持液量极小，适用于强放热反应的本质安全改造。",
+    "options": [
+      {"label": "A", "text": "正确"},
+      {"label": "B", "text": "错误"}
+    ],
+    "correctOptionLabels": ["A"],
+    "blankAnswers": [],
+    "explanation": "符合本质安全最小化原则。"
+  },
+  {
+    "chapter": "第 1 章 制药工艺热安全",
+    "type": "essay",
+    "stem": "请分步骤说明车间放大生产发生热失控的主要原因与防控结论。",
+    "options": [],
+    "correctOptionLabels": [],
+    "blankAnswers": [],
+    "answerPoints": [
+      {"title": "步骤 1：比表面积下降", "detail": "体积按立方增长而换热面积按平方增长，移热能力骤降。"},
+      {"title": "步骤 2：传质混合滞后", "detail": "搅拌不均导致局部过热与未反应物料累积。"},
+      {"title": "结论：本质安全防控", "detail": "采用半间歇控速滴加或连续流工艺并校核移热裕度。"}
+    ],
+    "explanation": "按物理机制与防控结论分步作答。"
+  }
+]
+```''',
+              },
+            },
+          ],
+        };
+
+        return http.Response.bytes(
+          utf8.encode(jsonEncode(aiPayload)),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final generated = await AiGeneratorService.generateQuestionsWithAi(
+        sourceText: AiGeneratorService.sampleLectureMaterial,
+        settings: const AppSettings(
+          aiBaseUrl: 'https://api.deepseek.com/v1',
+          aiApiKey: 'sk-test-key',
+          aiModel: 'deepseek-chat',
+        ),
+        count: 6,
+        selectedTypes: const {
+          QuestionType.fillBlank,
+          QuestionType.trueFalse,
+          QuestionType.essay,
+        },
+        httpClient: mockClient,
+      );
+
+      // Verify prompt includes full instructions & selected-type constraints
+      expect(capturedSystemPrompt, contains('fillBlank'));
+      expect(capturedSystemPrompt, contains('blankAnswers'));
+      expect(capturedSystemPrompt, contains('trueFalse'));
+      expect(capturedSystemPrompt, contains('essay'));
+      expect(capturedSystemPrompt, contains('步骤 1'));
+      expect(capturedUserPrompt, contains('填空题(fillBlank)'));
+      expect(capturedUserPrompt, contains('判断题(trueFalse)'));
+      expect(capturedUserPrompt, contains('解答题(essay)'));
+
+      // Verify parsed results
+      expect(generated.length, 3);
+      expect(generated[0].type, QuestionType.fillBlank);
+      expect(generated[0].blankAnswers, ['MTSR', 'TMRad']);
+      expect(generated[1].type, QuestionType.trueFalse);
+      expect(generated[1].trueFalseCorrectValue, isTrue);
+      expect(generated[2].type, QuestionType.essay);
+      expect(generated[2].effectiveAnswerPoints.length, 3);
+      expect(generated[2].effectiveAnswerPoints.first.title, contains('步骤 1'));
+    });
   });
 
   group('ImportScreen - iPhone & iPad 自适应 UI 渲染与交互冒烟测试', () {
@@ -618,16 +1018,21 @@ Q: 为什么小试安全的工艺放大后可能发生热失控？
 
       expect(find.text('导入资料与智能出题'), findsOneWidget);
 
-      // Mode 1: Tap "填入示例格式模板" -> automatically parses 5 sample questions
+      // Mode 1: Tap "填入示例格式模板" -> automatically parses 6 sample questions (covering all 6 types)
       await tester.tap(find.text('填入示例格式模板'));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('共 5 题'), findsWidgets);
+      expect(find.textContaining('共 6 题'), findsWidgets);
       expect(find.text('诱因多'), findsOneWidget);
 
       // Switch to Mode 2: 讲义出题
       await tester.tap(find.text('讲义出题'));
       await tester.pumpAndSettle();
+
+      expect(find.text('包含题型（可多选）'), findsOneWidget);
+      expect(find.widgetWithText(FilterChip, '填空题'), findsOneWidget);
+      expect(find.widgetWithText(FilterChip, '判断题'), findsOneWidget);
+      expect(find.widgetWithText(FilterChip, '解答题'), findsOneWidget);
 
       final sampleLectureBtn = find.text('填入示例复习讲义');
       await tester.ensureVisible(sampleLectureBtn);
